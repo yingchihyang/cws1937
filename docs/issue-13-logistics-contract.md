@@ -9,9 +9,12 @@ without a stock entry has no dispatchable inventory in the kernel.
 The planner submits a `SupplyProposal(observed_tick, source, destination, amount)`
 with a positive integer amount. The kernel owns inventory, daily route
 usage, in-transit supply, and arrival updates. It checks the tick and
-validates live stock and capacity under the simulation lock. Within one
-tick, dispatches compete in successful submission order. A proposal based
-on an earlier same-tick snapshot still succeeds if resources suffice.
+validates live stock and capacity under the simulation lock. This is
+optimistic tick-based validation. Within one tick, dispatches compete in
+successful submission order. A proposal formed from an earlier snapshot
+in the current tick succeeds only if both current source inventory and
+remaining capacity on its directed edge cover the requested amount.
+All outgoing edges from a source draw from the same inventory.
 Rejection leaves inventory, route usage, the shipment queue, and the ledger
 intact. Arrival credits the destination after the route's travel time.
 The observation is for trusted engine-side logistics planning and carries
@@ -26,8 +29,10 @@ and state formats.
 capacity, and latency values selected to exercise boundary conditions.
 The replay ledger labels the fixture as assumed and identifies the test
 file as its source. Tests exercise delayed arrival, conservation, live
-capacity conflicts, stale ticks, rejected transactions, checkpoint resume
-with a shipment in flight, and replay from the starting checkpoint.
+capacity conflicts, shared-source contention, acceptance from earlier
+same-tick observations, stale ticks, rejected transactions, checkpoint
+resume with a shipment in flight, and ledger and checkpoint parity with
+`move_supply`, including replay from the starting checkpoint.
 
 ## Remaining acceptance gaps
 

@@ -752,7 +752,10 @@ class Simulation:
             )
 
     def submit_supply(self, proposal: SupplyProposal) -> None:
-        """Validate a planner request against the live dispatch transaction."""
+        """Check the observation tick, then validate live stock and route capacity.
+
+        Earlier dispatches in the same tick may change both limits.
+        """
         if type(proposal) is not SupplyProposal:
             raise ValidationError("expected a SupplyProposal")
         with self._lock:
