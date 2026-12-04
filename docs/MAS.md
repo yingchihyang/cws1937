@@ -1,0 +1,70 @@
+# MAS v0.1 — Model Architecture Specification
+
+**Status:** Draft; modules below are contracts, not implementations.
+
+## 1. Runtime architecture
+- A versioned immutable-or-transactional world state advanced by a discrete time scheduler.
+- Pure, unit-tested transitions where possible; stochastic decisions use explicitly seeded streams.
+- Reusable sub-models driven from the same world-state ledger. No direct mutation across modules except through typed events/transactions.
+- Optional LLM agents may propose decisions, but engine, sources and constraints determine results.
+
+## 2. Modules
+| ID | Module | Input | Output | Verification focus |
+|---|---|---|---|---|
+| M01 | Geography | Nodes, terrain, rivers, infrastructure | Travel routes, capacities, defenses | Connectivity, geospatial reference |
+| M02 | Military | Formations, equipment, plans, terrain | Movement, combat, losses | Conservation, limits, replay |
+| M03 | Logistics | Stores, consumption, routes, capacity | Delivered supply, shortages | Flow conservation, no instant supply |
+| M04 | Political | Authority, loyalties, bargaining, beliefs | Compliance, policy implementation | Autonomous refusal, information limits |
+| M05 | Industry | Plants, labor, machines, material | Production, repair, relocation | Bills of materials, lead times |
+| M06 | Economy | Tax base, spending, money, trade | Budgets, inflation proxy, resources | Flow balances, explicit uncertainty |
+| M07 | Population | Residents, migration, recruitment, losses | Demographics, refugees, labor | Population conservation |
+| M08 | Diplomacy | Foreign policies, shipping, aid, treaties | Restrictions, supplies, access | Scenario-consistent external events |
+
+## 3. Data contracts (draft)
+All numerical records require:
+- `entity_id`, `valid_from`, `valid_to`, `unit`, `value` or `lower/upper`.
+- `source_id`, `provenance_class` (primary / scholarly-secondary / derived / assumed), `confidence`, and `method`.
+- Explicit distinction between observed state, inferred latent state, and scenario override.
+- Unknown values are null/uncertain, never silently zero.
+
+Event log fields: `run_id`, `tick`, `actor_id`, `event_type`, `inputs`, `outputs`, `source_or_rule_id`, `rng_stream`.
+
+## 4. Model semantics
+### Command and compliance
+Orders carry issuing authority, recipient unit, intended effect, dispatch time, arrival delay, cost, and political/operational obedience uncertainty. Orders cannot unconditionally transfer regional formations to central control.
+
+### Supply
+Route-constrained flow on a time-varying directed graph; bottlenecks include carrying capacity, interruption, weather, security, and priority. A location cannot consume supplies it never received.
+
+### Military
+Separate nominal strength, effective strength, organization/cohesion, fatigue, equipment, training, morale, terrain, firepower, and supply. No universal multiplicative formula is assumed until justified and tested.
+
+### Industry
+Represent facilities and conversion lead times, machinery imports, labor, inputs, transport, relocation downtime, and product categories. Avoid interchangeable abstract 'military factory' outputs.
+
+### Agent knowledge
+Different actors access different observations with noise and delays. The simulator may maintain authoritative ground truth for validation, but no decision agent reads it directly.
+
+## 5. Proposed scheduling sequence
+1. Deliver delayed information and orders.
+2. Collect decisions from agents or scripted policies.
+3. Validate authority and available resources.
+4. Resolve planned movements and logistics.
+5. Resolve engagements and losses.
+6. Resolve production, finance, and population flows on their own schedules.
+7. Commit transactions; assert invariants.
+8. Emit observations and run diagnostics.
+
+Exact order and simultaneous-action conflict resolution require specification before implementation.
+
+## 6. Engine interfaces (illustrative, not final API)
+```python
+observation = observe(state, actor_id, tick, observation_policy)
+orders = policy.decide(observation, actor_config)
+validated = validate_orders(state, actor_id, orders)
+next_state, events = advance(state, validated, seed)
+assert_invariants(state, next_state, events)
+```
+
+## 7. Verification gate
+Unit tests for balance equations, boundary conditions, determinism, order refusal, delayed delivery, graph disconnection, production delay, and uncertainty encoding must pass before any claims about historical scenarios.
