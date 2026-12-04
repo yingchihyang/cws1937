@@ -13,12 +13,15 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
+from datetime import date
+from math import isfinite
 from dataclasses import asdict, dataclass, field, replace
 from typing import Literal, TextIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import RLock
 import os
+import operator
 import hashlib
 import json
 from random import Random
@@ -26,6 +29,7 @@ from random import Random
 OrderKind = Literal["move"]
 CHECKPOINT_VERSION = 1
 LEDGER_VERSION = 2
+PROVENANCE_VERSION = 1
 POLICY_VERSION = 1
 MAX_PROPOSAL_BYTES = 4096
 EventKind = Literal["order_queued", "order_rejected", "movement_started", "movement_arrived", "supply_dispatched", "supply_arrived"]
@@ -202,7 +206,7 @@ def _digest(record: dict) -> str:
     return hashlib.sha256(_canonical_json(record)).hexdigest()
 
 
-def _canonical_json(record: dict) -> bytes:
+def _canonical_json(record: object) -> bytes:
     return json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
 
 
@@ -223,6 +227,118 @@ def _rng_state(record: list) -> tuple:
     return version, tuple(internal), cached_gaussian
 
 
+def _scenario_provenance(records: list[dict]) -> list[dict]:
+    required = {"input_id", "version", "source_id", "provenance_class", "confidence", "method"}
+    numeric_fields = {"entity_id", "unit", "valid_from", "valid_to", "basis"}
+    value_fields = {"value", "lower", "upper"}
+    allowed = required | numeric_fields | value_fields | {"source_locator"}
+
+    def has_text(value):
+        return type(value) is str and bool(value.strip())
+
+    def is_number(value):
+        return type(value) is int or (type(value) is float and isfinite(value))
+
+    if type(records) is not list:
+        raise ValidationError("scenario input provenance must be a list")
+    seen = set()
+    for record in records:
+        if type(record) is not dict or not required <= record.keys() <= allowed:
+            raise ValidationError("invalid scenario input provenance fields")
+        if not all(has_text(record[field]) for field in required - {"confidence"}):
+            raise ValidationError("scenario input provenance requires non-empty strings")
+        category = record["provenance_class"]
+        if category not in ("primary", "scholarly-secondary", "derived", "assumed"):
+            raise ValidationError("invalid scenario input provenance class")
+        confidence = record["confidence"]
+        if confidence is not None and (not is_number(confidence) or not 0 <= confidence <= 1):
+            raise ValidationError("scenario input confidence must be null or between 0 and 1")
+        if ("source_locator" in record or category in ("primary", "scholarly-secondary")):
+            if not has_text(record.get("source_locator")):
+                raise ValidationError("historical scenario input requires a source locator")
+        identity = (record["input_id"], record["version"])
+        if identity in seen:
+            raise ValidationError("duplicate scenario input provenance")
+        seen.add(identity)
+
+        values = value_fields & record.keys()
+        if values or numeric_fields & record.keys():
+            if not all(has_text(record.get(field)) for field in numeric_fields):
+                raise ValidationError("incomplete numerical scenario input provenance")
+            if record["basis"] not in ("observed", "inferred", "scenario-override"):
+                raise ValidationError("invalid numerical scenario input basis")
+            try:
+                start, end = (date.fromisoformat(record[field]) for field in ("valid_from", "valid_to"))
+                if (start.isoformat(), end.isoformat()) != (record["valid_from"], record["valid_to"]):
+                    raise ValueError
+            except ValueError as error:
+                raise ValidationError("invalid scenario input validity dates") from error
+            if end < start:
+                raise ValidationError("invalid scenario input validity range")
+            if values == {"value"} and (record["value"] is None or is_number(record["value"])):
+                continue
+            if (values != {"lower", "upper"} or not all(is_number(record[key]) for key in values)
+                    or record["lower"] > record["upper"]):
+                raise ValidationError("invalid numerical scenario input value or bounds")
+    return deepcopy(records)
+
+
+class _RecordedRandom(Random):
+    """Use Python distributions while recording their state-changing primitives."""
+
+    def __init__(self, seed: int, record: Callable):
+        self.generator = Random(seed)
+        self.record = record
+
+    def random(self):
+        value = self.generator.random()
+        self.record("random", [])
+        return value
+
+    def getrandbits(self, k):
+        k = operator.index(k)
+        value = self.generator.getrandbits(k)
+        self.record("getrandbits", [k])
+        return value
+
+    def gauss(self, mu=0.0, sigma=1.0):
+        # The cached variate depends only on the underlying standard draw.
+        value = self.generator.gauss()
+        self.record("gauss", [])
+        return mu + value * sigma
+
+
+class RandomStream:
+    """A locked draw interface with read-only access to generator state."""
+
+    _methods = frozenset({
+        "random", "getrandbits", "randbytes", "randrange", "randint", "choice",
+        "choices", "shuffle", "sample", "uniform", "triangular", "betavariate",
+        "expovariate", "gammavariate", "gauss", "lognormvariate", "normalvariate",
+        "vonmisesvariate", "paretovariate", "weibullvariate", "binomialvariate",
+    })
+
+    def __init__(self, simulation: Simulation, name: str):
+        self._simulation = simulation
+        self._name = name
+
+    def getstate(self) -> tuple:
+        with self._simulation._lock:
+            return self._simulation._random_streams[self._name].generator.getstate()
+
+    def __getattr__(self, name: str):
+        if name not in self._methods:
+            raise AttributeError(name)
+        simulation = self._simulation
+        method = getattr(simulation._random_streams[self._name], name)
+
+        def draw(*args, **kwargs):
+            with simulation._lock:
+                return method(*args, **kwargs)
+
+        return draw
+
+
 class Simulation:
     def __init__(self, state: State, *, seed: int = 0):
         if type(seed) is not int:
@@ -236,7 +352,8 @@ class Simulation:
         )
         self._state.verify()
         self._seed = seed
-        self._random_streams: dict[str, Random] = {}
+        self._random_streams: dict[str, _RecordedRandom] = {}
+        self._rng_operations: list[list] = []
         self._lock = RLock()
 
     @property
@@ -264,23 +381,57 @@ class Simulation:
                 raise InvariantError("troops not conserved")
             self._state = draft
 
-    def random_stream(self, name: str) -> Random:
-        """Return a simulation-local generator for trusted, serialized callers."""
+    def random_stream(self, name: str) -> RandomStream:
+        """Return a simulation-local stream that serializes draws and checkpoints."""
         if type(name) is not str or not name:
             raise ValidationError("random stream name must be a non-empty string")
         with self._lock:
             if name not in self._random_streams:
                 stream_key = json.dumps([self._seed, name], ensure_ascii=True).encode("ascii")
                 stream_seed = int.from_bytes(hashlib.sha256(stream_key).digest(), "big")
-                self._random_streams[name] = Random(stream_seed)
-            return self._random_streams[name]
+                self._random_streams[name] = _RecordedRandom(
+                    stream_seed, lambda operation, args: self._record_rng_operation(name, operation, args)
+                )
+                self._record_rng_operation(name, "initialize", [])
+            return RandomStream(self, name)
+
+    def _record_rng_operation(self, name: str, operation: str, args: list) -> None:
+        _, words, cached = self._random_streams[name].generator.getstate()
+        self._rng_operations.append([name, operation, args, words[-1], cached])
+
+    def _replay_rng(self, operations: list) -> None:
+        for name, operation, args, _, _ in operations:
+            if operation == "initialize" and args == [] and name not in self._random_streams:
+                self.random_stream(name)
+                continue
+            if name not in self._random_streams:
+                raise ValidationError("RNG operation requires an initialized stream")
+            stream = self.random_stream(name)
+            if operation == "random" and args == []:
+                stream.random()
+            elif operation == "gauss" and args == []:
+                stream.gauss()
+            elif (operation == "getrandbits" and type(args) is list and len(args) == 1
+                  and type(args[0]) is int and 0 <= args[0] <= 2**31 - 1):
+                # Full-word chunks preserve the final state and bound allocation.
+                remaining = args[0]
+                generator = self._random_streams[name].generator
+                while remaining:
+                    chunk = min(remaining, 4096)
+                    generator.getrandbits(chunk)
+                    remaining -= chunk
+                self._record_rng_operation(name, operation, args)
+            else:
+                raise ValidationError("invalid RNG operation")
+        if _canonical_json(self._rng_operations) != _canonical_json(operations):
+            raise ValidationError("replayed RNG history does not match ledger")
 
     def checkpoint(self) -> dict:
         """Return a detached JSON-compatible simulation snapshot."""
         with self._lock:
             streams = {}
             for name, stream in self._random_streams.items():
-                version, words, cached = stream.getstate()
+                version, words, cached = stream.generator.getstate()
                 streams[name] = [version, list(words), cached]
             return {
                 "schema_version": CHECKPOINT_VERSION,
@@ -320,27 +471,33 @@ class Simulation:
             )
             sim = cls(state, seed=rng["seed"])
             for name, record in rng["streams"].items():
-                sim.random_stream(name).setstate(_rng_state(record))
+                sim.random_stream(name)
+                sim._random_streams[name].generator.setstate(_rng_state(record))
+            sim._rng_operations.clear()
             if _canonical_json(sim.checkpoint()) != _canonical_json(checkpoint):
                 raise ValidationError("noncanonical checkpoint contents")
         except (AttributeError, KeyError, TypeError, ValueError, OverflowError, InvariantError) as error:
             raise ValidationError(f"invalid checkpoint: {error}") from error
         return sim
 
-    def _ledger(self, run_id: str, scenario_id: str, scenario_inputs: list[dict] | None) -> dict:
+    def _ledger(self, run_id: str, scenario_id: str, scenario_inputs: list[dict]) -> dict:
         for label, identifier in (("run_id", run_id), ("scenario_id", scenario_id)):
             if not isinstance(identifier, str) or not identifier.strip():
                 raise ValidationError(f"{label} must be a non-empty string")
-        checkpoint = self.checkpoint()
+        with self._lock:
+            checkpoint = self.checkpoint()
+            rng_operations = deepcopy(sorted(self._rng_operations, key=lambda entry: entry[0]))
         state = checkpoint["state"]
         return {
             "schema_version": LEDGER_VERSION,
             "run_id": run_id,
             "scenario_id": scenario_id,
-            "scenario_inputs": deepcopy(scenario_inputs) if scenario_inputs is not None else [],
+            "scenario_provenance_version": PROVENANCE_VERSION,
+            "scenario_inputs": _scenario_provenance(scenario_inputs),
             "tick": state["tick"],
             "simulation_digest": _digest(checkpoint),
             "checkpoint": checkpoint,
+            "rng_operations": rng_operations,
             "events": [
                 {"run_id": run_id, "sequence": sequence, "event_type": event["kind"],
                  **{key: value for key, value in event.items() if key != "kind"}}
@@ -351,7 +508,7 @@ class Simulation:
     def write_ledger(self, destination: TextIO, *, run_id: str, scenario_id: str,
                      scenario_inputs: list[dict] | None = None) -> None:
         """Export a versioned JSON ledger to a caller-managed stream."""
-        payload = self._ledger(run_id, scenario_id, scenario_inputs)
+        payload = self._ledger(run_id, scenario_id, [] if scenario_inputs is None else scenario_inputs)
         destination.write(json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n")
 
     def save_ledger(self, destination: Path, *, run_id: str, scenario_id: str,
@@ -384,13 +541,20 @@ class Simulation:
         try:
             if ledger["schema_version"] != LEDGER_VERSION:
                 raise ValidationError("unsupported ledger version")
+            if (type(ledger.get("scenario_provenance_version")) is not int
+                    or ledger["scenario_provenance_version"] != PROVENANCE_VERSION):
+                raise ValidationError("unsupported scenario input provenance version")
             final = cls.from_checkpoint(ledger["checkpoint"])
             metadata = (ledger["run_id"], ledger["scenario_id"], ledger["scenario_inputs"])
+            final._rng_operations = ledger["rng_operations"]
             if _canonical_json(final._ledger(*metadata)) != _canonical_json(ledger):
                 raise ValidationError("ledger does not match final checkpoint")
             replay = cls.from_checkpoint(initial_checkpoint)
             if replay._seed != final._seed or replay._state.tick > final._state.tick:
                 raise ValidationError("initial checkpoint seed or tick does not match ledger")
+            replay._replay_rng(ledger["rng_operations"])
+            if _canonical_json(replay.checkpoint()["rng"]) != _canonical_json(ledger["checkpoint"]["rng"]):
+                raise ValidationError("replayed RNG state does not match ledger")
             history = final._state.events
             prefix = replay._state.events
             if history[:len(prefix)] != prefix:
@@ -412,9 +576,7 @@ class Simulation:
                 raise ValidationError("replayed state or events do not match ledger")
         except (AttributeError, KeyError, TypeError, ValueError, InvariantError) as error:
             raise ValidationError(f"invalid replay: {error}") from error
-        # M1 transitions consume no draws. Resume trusted callers' streams
-        # from their recorded positions after auditing the world transitions.
-        return final
+        return replay
 
     def observe(self, actor: str) -> dict:
         """Return owner-only observations, without stocks or topology."""
@@ -437,7 +599,9 @@ class Simulation:
         return _canonical_json({"schema_version": POLICY_VERSION, "actor_id": actor,
                                 "observation": self.observe(actor)})
 
-    def submit_policy_proposal(self, actor: str, proposal: bytes) -> None:
+    def submit_policy_proposal(
+        self, actor: str, proposal: bytes, *, observed_tick: int | None = None
+    ) -> None:
         """Validate untrusted JSON bytes. The trusted transport supplies actor."""
         if type(proposal) is not bytes or len(proposal) > MAX_PROPOSAL_BYTES:
             raise ValidationError("policy proposal must be at most 4096 JSON bytes")
@@ -452,7 +616,8 @@ class Simulation:
             raise ValidationError("invalid policy proposal envelope")
         action = response["action"]
         with self._lock:
-            if response["tick"] != self._state.tick:
+            if (response["tick"] != self._state.tick
+                    or (observed_tick is not None and response["tick"] != observed_tick)):
                 raise ValidationError("stale policy proposal")
             if action is None:
                 return

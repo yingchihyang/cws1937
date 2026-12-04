@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CWS1937 scenario input provenance v1",
+  "description": "Ledger provenance with unique (input_id, version) pairs. The kernel also validates calendar dates and orders validity and uncertainty bounds.",
+  "type": "object",
+  "required": ["scenario_provenance_version", "scenario_inputs"],
+  "properties": {
+    "scenario_provenance_version": {"const": 1},
+    "scenario_inputs": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/input"}
+    }
+  },
+  "$defs": {
+    "text": {"type": "string", "pattern": "\\S"},
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input_id", "version", "source_id", "provenance_class", "confidence", "method"],
+      "properties": {
+        "input_id": {"$ref": "#/$defs/text"},
+        "version": {"$ref": "#/$defs/text"},
+        "source_id": {"$ref": "#/$defs/text"},
+        "provenance_class": {"enum": ["primary", "scholarly-secondary", "derived", "assumed"]},
+        "confidence": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+        "method": {"$ref": "#/$defs/text"},
+        "source_locator": {"$ref": "#/$defs/text"},
+        "entity_id": {"$ref": "#/$defs/text"},
+        "unit": {"$ref": "#/$defs/text"},
+        "valid_from": {"type": "string", "format": "date"},
+        "valid_to": {"type": "string", "format": "date"},
+        "basis": {"enum": ["observed", "inferred", "scenario-override"]},
+        "value": {"type": ["number", "null"]},
+        "lower": {"type": "number"},
+        "upper": {"type": "number"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"provenance_class": {"enum": ["primary", "scholarly-secondary"]}}},
+          "then": {"required": ["source_locator"]}
+        },
+        {
+          "if": {
+            "anyOf": [
+              {"required": ["entity_id"]}, {"required": ["unit"]},
+              {"required": ["valid_from"]}, {"required": ["valid_to"]},
+              {"required": ["basis"]}, {"required": ["value"]},
+              {"required": ["lower"]}, {"required": ["upper"]}
+            ]
+          },
+          "then": {
+            "required": ["entity_id", "unit", "valid_from", "valid_to", "basis"],
+            "oneOf": [
+              {"required": ["value"], "not": {"anyOf": [{"required": ["lower"]}, {"required": ["upper"]}]}},
+              {"required": ["lower", "upper"], "not": {"required": ["value"]}}
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

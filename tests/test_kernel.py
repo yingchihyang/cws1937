@@ -1,5 +1,6 @@
 from io import StringIO
 import json
+import os
 import subprocess
 import sys
 
@@ -393,3 +394,168 @@ def test_atomic_ledger_and_replay(tmp_path, monkeypatch):
     initial["state"]["stocks"]["A"] += 1
     with pytest.raises(ValidationError, match="replayed state"):
         Simulation.replay_ledger(initial, ledger)
+
+
+def export_ledger(sim, **kwargs):
+    output = StringIO()
+    sim.write_ledger(output, run_id="run", scenario_id="fixture", **kwargs)
+    return json.loads(output.getvalue())
+
+
+@pytest.mark.parametrize("tamper", ["delete", "reorder", "inject", "gaussian", "checkpoint"])
+def test_replay_rejects_tampered_rng_history(tamper):
+    from cws1937.kernel import _digest
+
+    sim = example()
+    initial = sim.checkpoint()
+    stream = sim.random_stream("policy")
+    stream.gauss()
+    stream.getrandbits(15)
+    stream.gauss()  # consumes the cache, even though no MT19937 words are drawn
+    ledger = export_ledger(sim)
+    assert Simulation.replay_ledger(initial, ledger).digest() == sim.digest()
+    operations = ledger["rng_operations"]
+    if tamper == "delete":
+        del operations[2]
+    elif tamper == "reorder":
+        operations[1], operations[2] = operations[2], operations[1]
+    elif tamper == "inject":
+        operations.append(["policy", "random", [], 0, None])
+    elif tamper == "gaussian":
+        operations.pop()
+    elif tamper == "checkpoint":
+        ledger["checkpoint"]["rng"]["streams"]["policy"][1][-1] += 1
+        ledger["simulation_digest"] = _digest(ledger["checkpoint"])
+    with pytest.raises(ValidationError, match="RNG"):
+        Simulation.replay_ledger(initial, ledger)
+
+
+def test_rng_resume_tracks_distribution_draws_and_stream_creation():
+    from random import Random
+
+    sim = example()
+    sim.random_stream("policy").gauss()
+    initial = sim.checkpoint()
+    resumed = Simulation.from_checkpoint(initial)
+    stream = resumed.random_stream("policy")
+    reference = Random()
+    reference.setstate(stream.getstate())
+    assert stream.sample(range(100), 8) == reference.sample(range(100), 8)
+    assert stream.getrandbits(4100) == reference.getrandbits(4100)
+    assert stream.gauss(3, 5) == reference.gauss(3, 5)
+    resumed.random_stream("unused")
+    assert Simulation.replay_ledger(initial, export_ledger(resumed)).digest() == resumed.digest()
+    for mutation in ("seed", "setstate", "gauss_next"):
+        assert not hasattr(stream, mutation)
+
+
+def test_concurrent_draws_and_ledger_exports_are_consistent():
+    from concurrent.futures import ThreadPoolExecutor
+
+    sim = example()
+    initial = sim.checkpoint()
+    stream = sim.random_stream("policy")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = []
+        for _ in range(20):
+            futures.append(pool.submit(stream.sample, range(1000), 40))
+            futures.append(pool.submit(export_ledger, sim))
+        ledgers = [future.result() for future in futures[1::2]]
+    for ledger in ledgers:
+        assert Simulation.replay_ledger(initial, ledger).digest() == ledger["simulation_digest"]
+    assert Simulation.replay_ledger(initial, export_ledger(sim)).digest() == sim.digest()
+
+
+@pytest.mark.parametrize("change", [
+    {"method": None}, {"input_id": " "}, {"provenance_class": "unknown"},
+    {"confidence": True}, {"confidence": float("inf")}, {"confidence": 1.1},
+    {"provenance_class": "primary"}, {"unit": "troops"}, {"value": 0},
+    {"unknown_field": 1},
+])
+def test_malformed_provenance_rejected_on_export_and_replay(change):
+    sim = example()
+    initial = sim.checkpoint()
+    record = dict(input_id="map", version="1", source_id="fixture", provenance_class="assumed",
+                  confidence=None, method="synthetic fixture")
+    ledger = export_ledger(sim, scenario_inputs=[record])
+    bad_record = {**record, **change}
+    with pytest.raises(ValidationError):
+        export_ledger(sim, scenario_inputs=[bad_record])
+    ledger["scenario_inputs"] = [bad_record]
+    with pytest.raises(ValidationError):
+        Simulation.replay_ledger(initial, ledger)
+
+
+def test_historical_numerical_provenance_and_version():
+    sim = example()
+    initial = sim.checkpoint()
+    record = dict(input_id="strength", version="1", source_id="fixture", provenance_class="primary",
+                  source_locator="folio 10", confidence=0.5, method="transcription", unit="people",
+                  entity_id="central", basis="observed", valid_from="1937-01-01",
+                  valid_to="1937-01-31", lower=10, upper=15)
+    ledger = export_ledger(sim, scenario_inputs=[record])
+    assert Simulation.replay_ledger(initial, ledger).digest() == sim.digest()
+    for change in ({"valid_to": "1937-02-31"}, {"valid_to": "1936-12-31"}, {"lower": 20}):
+        with pytest.raises(ValidationError):
+            export_ledger(sim, scenario_inputs=[{**record, **change}])
+    with pytest.raises(ValidationError, match="duplicate"):
+        export_ledger(sim, scenario_inputs=[record, record])
+    del ledger["scenario_provenance_version"]
+    with pytest.raises(ValidationError, match="provenance version"):
+        Simulation.replay_ledger(initial, ledger)
+
+
+def test_isolated_host_binds_actor_and_launches_with_minimal_mounts(tmp_path, monkeypatch):
+    from cws1937.policy_host import IsolatedPolicyHost
+
+    sim = example()
+    host = IsolatedPolicyHost(sim, "nanjing", tmp_path, ("/worker",))
+
+    def worker(argv, stdin):
+        assert argv[0] == "/usr/bin/bwrap"
+        assert {"--unshare-all", "--unshare-user", "--die-with-parent", "--clearenv"} <= set(argv)
+        assert argv[argv.index("--ro-bind") + 1:argv.index("--ro-bind") + 3] == [str(tmp_path), "/"]
+        assert argv[-2:] == ["--", "/worker"]
+        request = json.load(stdin)
+        assert request["actor_id"] == "nanjing"
+        assert set(request["observation"]["formations"]) == {"central"}
+        return json.dumps({"schema_version": 1, "tick": 0, "action": {
+            "formation_id": "central", "destination": "B", "kind": "move", "dispatch_delay": 1,
+        }}).encode()
+
+    monkeypatch.setattr(IsolatedPolicyHost, "_run_worker", lambda self, *args: worker(*args))
+    host.run()
+    assert sim.state.events[-1].actor_id == "nanjing"
+
+
+def test_isolated_host_rejects_reply_claiming_new_tick(tmp_path, monkeypatch):
+    from cws1937.policy_host import IsolatedPolicyHost
+
+    sim = example()
+    host = IsolatedPolicyHost(sim, "nanjing", tmp_path, ("/worker",))
+
+    def exchange(self, request):
+        assert json.loads(request)["observation"]["tick"] == 0
+        sim.advance()
+        return b'{"schema_version":1,"tick":1,"action":null}'
+
+    monkeypatch.setattr(IsolatedPolicyHost, "_exchange", exchange)
+    with pytest.raises(ValidationError, match="stale"):
+        host.run()
+
+
+@pytest.mark.parametrize("behavior, error", [
+    ("print('x' * 4097)", ValidationError),
+    ("raise SystemExit(3)", ValidationError),
+    ("import time; time.sleep(10)", TimeoutError),
+])
+def test_isolated_host_worker_failures(tmp_path, behavior, error):
+
+    from cws1937.policy_host import IsolatedPolicyHost
+
+    sim = example()
+    host = IsolatedPolicyHost(sim, "nanjing", tmp_path, ("/worker",), timeout=0.5)
+    with open(os.devnull, "rb") as stdin:
+        with pytest.raises(error):
+            host._run_worker([sys.executable, "-c", behavior], stdin)
+    assert not sim.state.events

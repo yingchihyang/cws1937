@@ -25,12 +25,22 @@ actor from the transport, rejects malformed or stale replies, and validates
 orders through the ordinary authority, transit, route, and delay checks.
 The submission API takes bytes and has no policy execution hook.
 
-Deploy policy code under a separate security principal or sandbox with only
-the observation/proposal channel and the resources the policy needs. The host
-must enforce its own time and resource limits, including bounded response reads
-and deterministic proposal delivery order. A subprocess under the engine's
-account can inherit access to engine files and credentials. The process
-round-trip test verifies the wire contract using a controlled worker.
+For untrusted code, configure a dedicated Linux worker through
+`cws1937.policy_host.IsolatedPolicyHost(simulation, actor, rootfs, command)`.
+The trusted run driver chooses the actor, root filesystem and command.
+`host.run()` launches one Bubblewrap process per observation, with separate
+user, PID, network and IPC namespaces, dropped capabilities, a cleared
+environment and a dedicated read-only root filesystem. The worker receives
+the actor-specific observation on stdin and returns at most 4096 bytes on
+stdout. The host checks both the request tick and the current simulation tick
+before submission. Launch errors, timeouts, excess output and nonzero exit
+status abort submission.
+
+Deployment requires a trusted Bubblewrap binary, namespace support and a
+curated runtime directory containing the worker and its dependencies. Use a
+dedicated Linux service and apply CPU, memory and process quotas at deployment.
+The trusted driver controls proposal delivery order. The JSON endpoints and
+trusted Python callbacks can also be used independently of this host.
 
 ## Transactions and scheduling
 
@@ -56,8 +66,10 @@ queue sequence, and all initialized RNG streams, including their MT19937
 positions and cached Gaussian values. `Simulation.digest()` hashes the
 canonical checkpoint with SHA-256. `State.digest()` hashes the world and its
 audit history. Use the same kernel and compatible Python RNG implementation
-for exact replay. Serialize trusted RNG draws with transitions and checkpoint
-operations. The current kernel transitions consume no draws.
+for exact replay. Named streams serialize each complete distribution call
+with transitions, checkpoints and ledger snapshots using the simulation lock.
+Stream handles expose draws and read-only state inspection. The current kernel
+transitions consume no draws.
 
 `Simulation.write_ledger(file, run_id=..., scenario_id=..., scenario_inputs=...)`
 exports ledger v2. Each event contains `sequence`, `run_id`, `tick`,
@@ -68,14 +80,23 @@ identify the version of the modeled rule. Inputs and outputs are named JSON
 objects with typed values. Order and shipment references connect dispatch,
 resolution, and arrival. Ledger v1 exports remain archival records.
 
-Pass scenario input provenance as a list of JSON objects with input identifiers,
-versions, source IDs, provenance classes, confidence, and method. Record
-applicable units, validity dates, and uncertainty with those inputs. The caller
-supplies the provenance. Retain the initial v1 checkpoint alongside the input
-manifest. `Simulation.replay_ledger(initial_checkpoint, ledger)` replays
-submissions, dispatches, and daily advances, then verifies the resulting world
-and event history against the ledger. It resumes external RNG consumption from
-the final checkpoint.
+Scenario inputs follow [provenance schema v1](../schemas/scenario-input-provenance.schema.json).
+Primary and scholarly-secondary records include a source locator. Numerical
+records include the entity, unit, validity dates, basis and either a value
+(including null for unknown) or ordered bounds. Confidence is null or a
+number in [0, 1].
+
+The ledger records each stream's initialization and state-changing primitives,
+including the resulting MT19937 cursor and Gaussian cache. Operations are
+ordered within each stream. Independent streams and deterministic world
+transitions can be replayed separately. Retain the checkpoint from the start
+of the run or the checkpoint used to resume it. Restoring a checkpoint starts
+a new RNG journal anchored at that snapshot. Replay re-executes the recorded
+operations and compares the cursor and cache after every entry and the full
+RNG state at the end. It independently verifies the world and event history.
+Earlier ledgers without the RNG journal and provenance version are archival.
+Replay verifies consistency with the supplied initial checkpoint. Authenticity
+requires trusting or signing the saved inputs and ledger.
 
 `Simulation.save_ledger(path, ...)` writes and syncs a sibling temporary file
 before atomically replacing the destination. On POSIX it also syncs the parent
@@ -86,7 +107,7 @@ retain any inputs submitted after the most recent durable save.
 
 ## Remaining acceptance work for Issue #4
 
-- Deploy and verify an isolated policy host for untrusted agents.
+- Verify the policy host in its production Linux deployment.
 - Define independent cadences and cross-module resolution for slower
   submodels once their transition contracts exist.
 - Supply actual scenario manifests with versioned inputs and source-linked
