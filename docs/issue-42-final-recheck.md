@@ -2,7 +2,8 @@
 
 `automation.controller_v4.final_recheck.recheck` compares a reviewer readback
 with a subsequent Publisher refetch. It returns `DENY` by default. A consistent
-approval returns `HUMAN_REQUIRED`. Every result carries `authorization: NONE`,
+approval returns `HUMAN_REQUIRED` at this comparison layer. Use
+`automation.controller_v4.final_gate.preview_gate` for the ledger handoff. Every result carries `authorization: NONE`,
 `host_validation: not_run`, and `execution_recheck_required: true`.
 
 ## Version 1 inputs
@@ -38,23 +39,93 @@ changed CI observation set or completion time requires a fresh baseline.
 The report includes head/base, cutoff, provenance and content hashes from
 both validated envelopes. It omits actor IDs, paths and source error text.
 
-## Verification and remaining acceptance
+## Offline policy and ledger handoff
 
-The tests use the fictional issue #40 fixture with synthetic approval,
-refetch timestamps and protection fingerprints. These inputs are software
-test assumptions. Run the slice with Python 3.12.
+The host supplies a `TrustedGate` independently of the observation envelopes.
+It binds the authenticated Publisher identity, reviewer permission confirmation,
+owner-approved roadmap pins, the reviewed ledger digest, and the fresh
+Supervisor target, snapshot and ledger digests. The target digest binds the
+repository, issue, PR, branch, head and base. The owner roadmap binds the
+approved issue body, prerequisites and budgets. The approved issue must be
+the single active issue and the PR must be the single active PR. Review and
+refetch must agree on the ledger contents and version. Both counters must
+be known and below their owner-approved caps.
+
+The host must authenticate the collector, reviewer and Publisher accounts,
+verify their effective permissions and verify source coverage and current
+state before constructing these objects. The data classes carry assertions
+and hashes. They perform no authentication. In particular, a file with
+`verified: true`, review prose, an input-derived hash, or an input assertion
+about GitHub App access supplies no trusted authority. The v4-02 normalized
+check rows carry names, statuses and head SHAs. The host must independently
+verify run and provider identities, and audit effective GitHub App
+permissions. The offline result leaves those host checks unmeasured.
+
+- An independently attested `REQUEST_CHANGES` yields `DENY` for publication
+  and an advisory `REVISE` action. A reviewer `BLOCKED` decision or a
+  failed gate yields `DENY` and `STOP`.
+- An `APPROVE` that clears the gates yields `HUMAN_REQUIRED` and
+  `HUMAN_MERGE_GATE`. The host may furnish a separate `OwnerAllowlist`
+  only after the owner has reviewed the exact head/base content and
+  approved the complete low-risk path set. Every path, including prior
+  rename or copy paths and deleted paths, must qualify under the existing
+  policy classifier. Path classification alone cannot establish that
+  changes are low risk. The owner scope excludes behavioral, architectural,
+  evidence and provenance, security, dependency, infrastructure and
+  automation changes.
+- A matching allowlist yields `ELIGIBLE_FOR_FUTURE_ALLOWLIST` with the
+  same `HUMAN_MERGE_GATE` action and `authorization: NONE`.
+
+The advisory result exposes the ledger version and a compare digest for
+accepted handoffs. The host is responsible for supplying its prior PR
+observation watermark and consumed review IDs, including consumed
+approvals. Repeated evaluation of identical inputs is deterministic.
+A future execution boundary needs durable replay tracking and a fresh,
+authenticated re-evaluation at execution time. It must atomically compare
+current target and ledger version, approval and permission state, scope,
+review, checks, protection and budget preconditions against the approved
+values, and reject on drift or prior consumption. It must require separate
+human approval. The compare digest is a fingerprint for this contract.
+The offline preview observes only the supplied samples, so a change
+followed by restoration between observations can escape detection.
+
+## Private dry run
 
 ```sh
-python3.12 -B -m unittest discover -s tests -p test_controller_v4_final_recheck.py
+python3.12 -B -m automation.controller_v4.final_gate private-fixture.json
+python3.12 -B -m automation.controller_v4.final_gate private-fixture.json --output private-report.json
 ```
 
-Open acceptance includes an authenticated collector and permission audit,
-CI run and provider identity, an owner approval contract, advisory future
-allowlist eligibility, supervisor and ledger pinning with budget checks,
-persistent replay tracking, and the private-file CLI and redaction tests for
-that CLI. The comparison only sees the supplied observations, so a change
-followed by restoration between observations can escape detection. A real
-execution boundary would need to re-fetch and evaluate again, require human
-approval, and atomically compare the complete approved state before taking
-any action. Hosted exact-SHA CI, independent review, two or three real shadow
-cycles, instrumentation evidence, a rollback drill and deployment remain open.
+The version 1 input has exactly `schema_version`, `reviewed` and `current`.
+Prepare only sanitized data and use a directory controlled by the operator.
+Input is capped at 16 KiB and must be an owner-private regular file. The
+reader rejects a symlink at the input filename and duplicate JSON keys.
+The optional output atomically creates a mode-0600 file and refuses any
+existing destination. The report includes canonical JSON hashes, reviewed
+and current SHA pairs, cutoff and declared provenance, field comparisons,
+blockers and unknowns. It omits free-form data such as paths and issue
+bodies. The CLI has no host attestation channel, so valid invocations
+report `DENY` and exit 1. Malformed input or an output error exits 2.
+No network, credential lookup, subprocess, SSH, GitHub or database
+operations are part of the CLI.
+
+## Verification and shadow procedure
+
+The tests use fictional v4-02 observations and simulated host assertions.
+These inputs verify software behavior under stated assumptions.
+
+```sh
+python3.12 -B -m pytest -q
+```
+
+For a separately authorized shadow exercise, audit the reviewer and
+Publisher accounts and effective GitHub App permissions first. Over two
+or three real read-only cycles, authenticate sources, verify exact paired
+SHAs, owner scope and ledger pins, and record redacted hash comparisons,
+denial reasons, latency and any unmeasured fields. Exercise a stale head
+or base, a replayed review and a ledger race. Abort an inconsistent cycle,
+preserve the redacted report and discard its advisory decision. Drill
+disabling the shadow invocation and returning to the existing manual flow.
+Hosted exact-SHA CI, independent review, real host sampling, measurements
+and the rollback drill are pending. The preview always reports
+`host_validation: not_run`.

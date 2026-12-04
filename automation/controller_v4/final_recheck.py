@@ -68,23 +68,32 @@ def recheck(reviewed, current, *, trusted=None):
     attested = type(trusted) is TrustedRecheck
     report = {"schema_version": 1, "decision": "DENY", "authorization": "NONE",
               "host_validation": "not_run", "execution_recheck_required": True,
-              "reviewed": None, "current": None}
+              "reviewed": None, "current": None, "comparison": None}
 
     def result(reason, decision="DENY"):
         return dict(report, decision=decision, reason=reason)
 
-    if not attested:
-        return result("recheck_unattested")
     try:
-        baseline = _inspect(reviewed, trusted.reviewed_collection)
-        final = _inspect(current, trusted.current_collection)
-        checked_at = _timestamp(trusted.checked_at)
+        baseline = _inspect(reviewed, trusted.reviewed_collection if attested else None)
+        final = _inspect(current, trusted.current_collection if attested else None)
+        checked_at = _timestamp(trusted.checked_at) if attested else None
     except (ValueError, RecursionError):
         return result("invalid_recheck_input")
     for label, view, inspected in (("reviewed", reviewed, baseline), ("current", current, final)):
         report[label] = {key: inspected[key]
                          for key in ("head_sha", "base_sha", "as_of", "provenance")}
         report[label]["sha256"] = observation_sha256(view)
+    report["comparison"] = {
+        key: baseline[key] == final[key]
+        for key in ("target_sha256", "head_sha", "base_sha", "provenance")
+    }
+    for field in ("pr_state", "protection_sha256"):
+        old_value, new_value = reviewed[field], current[field]
+        report["comparison"][field] = (
+            None if old_value is None or new_value is None else old_value == new_value
+        )
+    if not attested:
+        return result("recheck_unattested")
     if (trusted.reviewed_sha256 != report["reviewed"]["sha256"]
             or trusted.current_sha256 != report["current"]["sha256"]):
         return result("recheck_pin_mismatch")
@@ -94,8 +103,6 @@ def recheck(reviewed, current, *, trusted=None):
     for label, inspected in (("reviewed", baseline), ("current", final)):
         if inspected["status"] != "PASS":
             return result(f"{label}_{inspected['reasons'][0]}")
-        if inspected["review_recommendation"] != "APPROVE":
-            return result(f"{label}_approval_required")
     if trusted.publisher_permission_confirmed is not True:
         return result("publisher_permission_unconfirmed")
 
@@ -126,4 +133,6 @@ def recheck(reviewed, current, *, trusted=None):
     drift = _source_drift(old, new)
     if drift is not None:
         return result(drift)
+    if baseline["review_recommendation"] == "REQUEST_CHANGES":
+        return result("changes_requested")
     return result("human_merge_required", decision="HUMAN_REQUIRED")
