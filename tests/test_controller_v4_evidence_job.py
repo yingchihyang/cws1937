@@ -107,6 +107,16 @@ class EvidenceJobTests(unittest.TestCase):
             with self.subTest(prefix=body[:20]):
                 self.assert_denied(self.reseal(body), "invalid_manifest")
 
+    def test_non_records_and_utf8_byte_boundary(self):
+        self.assert_denied(self.decide(pins={}), "approval_digest_mismatch")
+        self.assert_denied(self.decide(state={}), "replay_state_unavailable")
+        padded = self.body.ljust(4096, b" ")
+        self.assertEqual(self.reseal(padded).verdict, "ADMIT_OFFLINE")
+        self.assert_denied(self.reseal(padded + b" "), "invalid_manifest")
+        job = json.loads(self.body) | {"nonce": "fixturé"}
+        self.assert_denied(self.reseal(json.dumps(job, ensure_ascii=False).encode()),
+                           "invalid_manifest")
+
     def test_disallowed_operations_paths_provenance_and_budgets(self):
         job = json.loads(self.body)
         for override in (

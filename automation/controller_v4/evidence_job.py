@@ -124,13 +124,13 @@ def verify_job(
 ) -> JobDecision:
     """Check one manifest, returning a proposed replay transition on admission.
 
-    The caller supplies authoritative pins, current replay state and UTC Unix
+    The caller supplies structural pins, current replay state and UTC Unix
     seconds. This function performs no execution, collection or persistence.
     """
     if not isinstance(manifest, bytes) or len(manifest) > MAX_MANIFEST_BYTES:
         return JobDecision("DENY", "invalid_manifest")
     if (
-        pins is None
+        type(pins) is not JobPins
         or not _matches(pins.manifest_sha256, r"[a-f0-9]{64}")
         or not compare_digest(sha256(manifest).hexdigest(), pins.manifest_sha256)
     ):
@@ -154,7 +154,7 @@ def verify_job(
     if not _integer(now, 0) or not now < job["expires_at"]:
         return JobDecision("DENY", "expired_or_invalid_clock")
     if (
-        state is None
+        type(state) is not ReplayState
         or state.repository != job["repository"]
         or not _integer(state.watermark, 0)
         or not isinstance(state.nonces, frozenset)
