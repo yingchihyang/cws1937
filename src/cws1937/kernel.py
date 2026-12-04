@@ -16,7 +16,7 @@ import hashlib
 import json
 
 OrderKind = Literal["move", "transfer"]
-EventKind = Literal["order_queued", "order_rejected", "order_executed", "delivery"]
+EventKind = Literal["order_queued", "order_rejected", "order_executed", "movement_started", "movement_arrived", "delivery"]
 
 
 class ValidationError(ValueError):
@@ -96,6 +96,19 @@ class Delivery:
 
 
 @dataclass(frozen=True)
+class Movement:
+    """One formation traversing one edge; arrives on a future daily tick."""
+    formation_id: str
+    source: str
+    destination: str
+    arrival_tick: int
+
+    def __post_init__(self):
+        if not self.formation_id or not self.source or not self.destination or self.source == self.destination or self.arrival_tick < 1:
+            raise ValidationError("invalid movement")
+
+
+@dataclass(frozen=True)
 class Event:
     tick: int
     kind: EventKind
@@ -110,6 +123,7 @@ class State:
     edges: tuple[Edge, ...] = ()
     pending_orders: list[tuple[int, int, Action]] = field(default_factory=list)
     in_transit: list[Delivery] = field(default_factory=list)
+    movements: list[Movement] = field(default_factory=list)
     events: list[Event] = field(default_factory=list)
 
     def verify(self) -> None:
@@ -119,6 +133,10 @@ class State:
             raise InvariantError("negative troop count")
         if any(d.amount < 0 or d.arrival_tick <= self.tick for d in self.in_transit):
             raise InvariantError("invalid in-transit stock")
+        if any(m.arrival_tick <= self.tick or m.formation_id not in self.formations for m in self.movements):
+            raise InvariantError("invalid formation movement")
+        if len({m.formation_id for m in self.movements}) != len(self.movements):
+            raise InvariantError("duplicate formation movement")
         if any(t <= self.tick for t, _, _ in self.pending_orders):
             raise InvariantError("overdue pending order")
 
@@ -134,6 +152,7 @@ class State:
             "edges": [vars(e) for e in self.edges],
             "pending": [(t, seq, vars(a)) for t, seq, a in self.pending_orders],
             "deliveries": [vars(d) for d in self.in_transit],
+            "movements": [vars(m) for m in self.movements],
             "events": [vars(e) for e in self.events],
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -155,7 +174,9 @@ class Simulation:
         return {
             "tick": self.state.tick,
             "formations": {
-                k: {"location": v.location, "troops": v.troops}
+                k: {"location": v.location, "troops": v.troops,
+                    "movement": next(({"destination": m.destination, "arrival_tick": m.arrival_tick}
+                                      for m in self.state.movements if m.formation_id == k), None)}
                 for k, v in sorted(self.state.formations.items()) if v.owner == actor
             },
         }
@@ -166,6 +187,8 @@ class Simulation:
         unit = self.state.formations.get(order.formation_id)
         if unit is None or unit.owner != order.actor:
             raise AuthorityError("actor cannot command this formation")
+        if any(m.formation_id == order.formation_id for m in self.state.movements):
+            raise ValidationError("formation already in transit")
         if not any(e.source == unit.location and e.target == order.destination
                    for e in self.state.edges):
             raise ValidationError("no direct movement edge")
@@ -218,6 +241,15 @@ class Simulation:
             self.state.events.append(Event(self.state.tick, "delivery",
                                            ("arrived", d.source, d.destination, str(d.amount))))
 
+        # Resolve arrivals before processing newly delivered orders.
+        arrivals = [m for m in self.state.movements if m.arrival_tick <= self.state.tick]
+        self.state.movements = [m for m in self.state.movements if m.arrival_tick > self.state.tick]
+        for m in arrivals:
+            unit = self.state.formations[m.formation_id]
+            self.state.formations[unit.id] = replace(unit, location=m.destination)
+            self.state.events.append(Event(self.state.tick, "movement_arrived",
+                                           (unit.id, m.source, m.destination)))
+
         due = sorted((x for x in self.state.pending_orders if x[0] <= self.state.tick),
                      key=lambda x: (x[0], x[1]))
         self.state.pending_orders = [x for x in self.state.pending_orders
@@ -228,17 +260,24 @@ class Simulation:
                 self.state.events.append(Event(self.state.tick, "order_rejected",
                                                (a.actor, a.formation_id, "no_authority")))
                 continue
+            if any(m.formation_id == unit.id for m in self.state.movements):
+                self.state.events.append(Event(self.state.tick, "order_rejected",
+                                               (a.actor, a.formation_id, "already_in_transit")))
+                continue
             edge = next((e for e in self.state.edges if e.source == unit.location
                          and e.target == a.destination), None)
             if edge is None:
                 self.state.events.append(Event(self.state.tick, "order_rejected",
                                                (a.actor, a.formation_id, "no_route")))
                 continue
-            # This M1 skeleton models only dispatch delay. Movement travel
-            # times and location-level capacity are NOT implemented yet.
-            self.state.formations[unit.id] = replace(unit, location=a.destination)
-            self.state.events.append(Event(self.state.tick, "order_executed",
-                                           (a.actor, a.formation_id, a.destination)))
+            # Edge.days is the physical travel time after the delayed order arrives.
+            # During movement the formation remains at its last reported origin
+            # and is marked in transit; it is not operationally at the destination.
+            self.state.movements.append(Movement(unit.id, unit.location,
+                                                 a.destination, self.state.tick + edge.days))
+            self.state.events.append(Event(self.state.tick, "movement_started",
+                                           (a.actor, a.formation_id, unit.location,
+                                            a.destination, str(self.state.tick + edge.days))))
         self.state.verify()
         if self.state.total_supply() != before:
             raise InvariantError("supply not conserved")
