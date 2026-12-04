@@ -39,6 +39,8 @@ POLICY_VERSION = 1
 DAILY_DEMAND_VERSION = 1
 DAILY_DEMAND_RULE = "logistics.daily_demand.v1"
 MULTI_HOP_VERSION = 1
+EDGE_DISRUPTION_VERSION = 1
+EDGE_DISRUPTION_RULE = "logistics.edge_disruption.v1"
 MAX_PROPOSAL_BYTES = 4096
 EventKind = Literal[
     "order_queued", "order_rejected", "movement_started", "movement_arrived",
@@ -432,6 +434,35 @@ def _scenario_provenance(records: list[dict]) -> list[dict]:
     return deepcopy(records)
 
 
+def _edge_disruption_schedule(records: list[dict], edges: tuple[Edge, ...]) -> list[dict]:
+    required = {"source", "target", "capacity", "provenance"}
+    allowed = required | {"start_tick", "end_tick"}
+    if type(records) is not list:
+        raise ValidationError("edge disruptions must be a list")
+    routes = {(edge.source, edge.target): edge.daily_capacity for edge in edges}
+    for record in records:
+        if type(record) is not dict or not required <= record.keys() <= allowed:
+            raise ValidationError("invalid edge disruption fields")
+        source, target = record["source"], record["target"]
+        if type(source) is not str or type(target) is not str or (source, target) not in routes:
+            raise ValidationError("disruption requires an existing directed edge")
+        capacity = record["capacity"]
+        nominal = routes[source, target]
+        if type(nominal) is not int or type(capacity) is not int or not 0 <= capacity <= nominal:
+            raise ValidationError("invalid disruption capacity")
+        start = record.get("start_tick", 0)
+        if type(start) is not int or start < 0:
+            raise ValidationError("invalid disruption start tick")
+        if "end_tick" in record:
+            end = record["end_tick"]
+            if type(end) is not int or end <= start:
+                raise ValidationError("invalid disruption end tick")
+    _scenario_provenance([record["provenance"] for record in records])
+    return sorted(deepcopy(records), key=lambda record: (
+        record["provenance"]["input_id"], record["provenance"]["version"],
+    ))
+
+
 class _RecordedRandom(Random):
     """Use Python distributions while recording their state-changing primitives."""
 
@@ -491,7 +522,8 @@ class RandomStream:
 class Simulation:
     def __init__(self, state: State, *, seed: int = 0, schedule: SubmodelSchedule | None = None,
                  transitions: Mapping[Submodel, CounterTransition] | None = None,
-                 counters: Mapping[str, int] | None = None, daily_demand: list[dict] | None = None):
+                 counters: Mapping[str, int] | None = None, daily_demand: list[dict] | None = None,
+                 edge_disruptions: list[dict] | None = None):
         if type(seed) is not int:
             raise ValidationError("simulation seed must be an integer")
         self._state = deepcopy(state)
@@ -522,6 +554,12 @@ class Simulation:
                 raise ValidationError("daily demand requires a nonnegative integer in abstract-supply-units/day")
             formations.add(formation_id)
         self._daily_demand = sorted(rates, key=lambda rate: rate["entity_id"])
+        self._edge_disruptions = _edge_disruption_schedule(
+            [] if edge_disruptions is None else edge_disruptions, self._state.edges,
+        )
+        for edge in self._state.edges:
+            if self._remaining_supply_capacity(self._state, edge) < 0:
+                raise ValidationError("daily capacity usage exceeds disruption cap")
         self._seed = seed
         self._random_streams: dict[str, _RecordedRandom] = {}
         self._rng_operations: list[list] = []
@@ -625,6 +663,11 @@ class Simulation:
                 snapshot["daily_demand"] = {
                     "version": DAILY_DEMAND_VERSION, "rates": deepcopy(self._daily_demand),
                 }
+            if self._edge_disruptions:
+                snapshot["edge_disruptions"] = {
+                    "version": EDGE_DISRUPTION_VERSION, "rule_id": EDGE_DISRUPTION_RULE,
+                    "records": deepcopy(self._edge_disruptions),
+                }
             return snapshot
 
     def digest(self) -> str:
@@ -671,7 +714,15 @@ class Simulation:
                 if type(demand["version"]) is not int or demand["version"] != DAILY_DEMAND_VERSION:
                     raise ValidationError("unsupported daily demand version")
                 rates = demand["rates"]
-            sim = cls(state, seed=rng["seed"], daily_demand=rates)
+            disruptions = None
+            if "edge_disruptions" in checkpoint:
+                schedule = checkpoint["edge_disruptions"]
+                if (type(schedule["version"]) is not int
+                        or schedule["version"] != EDGE_DISRUPTION_VERSION
+                        or schedule["rule_id"] != EDGE_DISRUPTION_RULE):
+                    raise ValidationError("unsupported edge disruption rule or version")
+                disruptions = schedule["records"]
+            sim = cls(state, seed=rng["seed"], daily_demand=rates, edge_disruptions=disruptions)
             for name, record in rng["streams"].items():
                 sim.random_stream(name)
                 sim._random_streams[name].generator.setstate(_rng_state(record))
@@ -898,6 +949,16 @@ class Simulation:
                 return edge
         raise ValidationError("no supply route")
 
+    def _remaining_supply_capacity(self, state: State, edge: Edge) -> int:
+        route = (edge.source, edge.target)
+        capacity = edge.daily_capacity
+        for record in self._edge_disruptions:
+            if ((record["source"], record["target"]) == route
+                    and record.get("start_tick", 0) <= state.tick
+                    and ("end_tick" not in record or state.tick < record["end_tick"])):
+                capacity = min(capacity, record["capacity"])
+        return capacity - state.used_capacity.get(route, 0)
+
     def observe_supply(self, source: str, destination: str) -> SupplyObservation:
         """Read one route's dispatch inputs for a trusted logistics planner."""
         with self._lock:
@@ -905,7 +966,7 @@ class Simulation:
             edge = self._supply_edge(state, source, destination)
             return SupplyObservation(
                 state.tick, source, destination, state.stocks.get(source, 0),
-                edge.daily_capacity - state.used_capacity.get((source, destination), 0),
+                self._remaining_supply_capacity(state, edge),
                 edge.days,
             )
 
@@ -936,7 +997,7 @@ class Simulation:
                 raise ValidationError("insufficient stock")
             route = (first.source, first.target)
             used = state.used_capacity.get(route, 0)
-            if used + amount > first.daily_capacity:
+            if amount > self._remaining_supply_capacity(state, first):
                 raise ValidationError("route capacity exceeded")
             shipment = RoutedShipment(proposal.nodes, amount, len(state.events), 1, state.tick + first.days)
             state.stocks[first.source] -= amount
@@ -971,7 +1032,7 @@ class Simulation:
                 raise ValidationError("insufficient stock")
             route = (source, destination)
             used = state.used_capacity.get(route, 0)
-            if used + amount > edge.daily_capacity:
+            if amount > self._remaining_supply_capacity(state, edge):
                 raise ValidationError("route capacity exceeded")
             sequence = len(state.events)
             delivery = Delivery(source, destination, amount, state.tick + edge.days, sequence)
@@ -1163,11 +1224,12 @@ class Simulation:
             edge = self._supply_edge(state, *route)
             used = state.used_capacity.get(route, 0)
             hop = {"source": edge.source, "destination": edge.target}
-            if used + shipment.amount > edge.daily_capacity:
+            remaining = self._remaining_supply_capacity(state, edge)
+            if shipment.amount > remaining:
                 pending.append(replace(shipment, next_node=index, arrival_tick=None))
                 state.events.append(Event(
                     state.tick, "multi_hop_waited", None, inputs,
-                    {**hop, "remaining_capacity": edge.daily_capacity - used}, "logistics.multi_hop.wait.v1",
+                    {**hop, "remaining_capacity": remaining}, "logistics.multi_hop.wait.v1",
                 ))
                 continue
             arrival = state.tick + edge.days
