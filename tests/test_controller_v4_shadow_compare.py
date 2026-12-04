@@ -69,9 +69,17 @@ def retarget(collection, field, value):
         collection["ci"]["checks"][0][field] = value
 
 
-def integrated_fixture(*, later=False):
+def integrated_fixture(*, later=False, pr_offset=0):
     cycle = synthetic_cycle(8965)
     collection = cycle["review_collection"]
+    if pr_offset:
+        cycle["expected"]["pr"] += pr_offset
+        for export in cycle["exports"].values():
+            for event in export["events"]:
+                if "pr" in event:
+                    event["pr"] += pr_offset
+        retarget(collection, "pr", cycle["expected"]["pr"])
+        collection["review"]["id"] += pr_offset
     if later:
         head = cycle["expected"]["head_sha"]
         for export in cycle["exports"].values():

@@ -1,0 +1,114 @@
+{
+  "schema_version": 1,
+  "report_schema_version": 3,
+  "live_host_status": "not_run",
+  "trust_classes": {
+    "declared": "Sanitized, schema-checked payload with no identity authority.",
+    "caller_attested": "Independently supplied in-process pin; provenance remains synthetic in B-0.",
+    "unknown": "Missing, unavailable or unconfirmed evidence. Use null and STOP.",
+    "authenticated": "Reserved for evidence independently authenticated under B-1. B-0 never emits this class."
+  },
+  "sources": [
+    {
+      "id": "lf03b",
+      "contract": "docs/issue-36-head-verification.md#operator-evidence-bridge",
+      "source": "Existing role-specific sanitized Controller issue/claim/bundle, Publisher publication/CI, Reviewer decision exports",
+      "identity": ["role", "source", "repository", "task_id", "events[].id", "events[].issue", "events[].pr"],
+      "time": ["start", "end", "observed_at", "events[].observed_at"],
+      "mapping": "expected and exports -> legacy_head_evidence and audit.sources.lf03b; branch/head are checked against independent target pins",
+      "access": "Read service-account-specific sanitized exports only; Publisher supplies a sanitized read view without credential delegation",
+      "trust": "declared until digest is independently supplied through ShadowHandoff; raw installed paths/schema unknown"
+    },
+    {
+      "id": "controller_action",
+      "contract": "docs/issue-44-shadow-comparison.md#v31-action-bridge",
+      "source": "Separate v3.1 decision/action record; LF03B lifecycle events alone do not prove the actual action",
+      "identity": ["controller_id", "target_sha256", "lf03b_sha256"],
+      "time": ["observed_at"],
+      "mapping": "ShadowHandoff.legacy_action and independent ID/digest -> legacy_action, legacy_observation and audit.sources.legacy_action",
+      "access": "Controller-authorized sanitized read view",
+      "trust": "caller_attested; installed raw format and exact raw action mapping unknown"
+    },
+    {
+      "id": "pull_request",
+      "contract": "docs/issue-40-review-evidence.md#version-1-collection",
+      "source": "GET /repos/{owner}/{repo}/pulls/{pr} and GET /repos/{owner}/{repo}/pulls/{pr}/files",
+      "identity": ["PR number", "user.id", "head.ref", "head.sha", "base.sha"],
+      "time": ["read timestamp", "independently established SHA-pair start"],
+      "mapping": "number, user.id, head/base and complete paginated diff -> target, pr.author, pr.changed_files and audit.sources.pr",
+      "access": "Pull requests read",
+      "trust": "declared; independent readback required"
+    },
+    {
+      "id": "review",
+      "contract": "docs/issue-40-review-evidence.md#version-1-collection",
+      "source": "phase2e independent review plus GET /repos/{owner}/{repo}/pulls/{pr}/reviews",
+      "identity": ["id", "user.id", "commit_id", "state", "independently bound base SHA"],
+      "time": ["submitted_at", "read timestamp"],
+      "mapping": "id, user.id, state and submitted_at -> review.id, reviewer, decision, submitted_at; independent base/diff binding and replay check required",
+      "access": "Pull requests read; phase2e record via Reviewer-authorized read view with audited independence",
+      "trust": "caller_attested for pinned views; raw installed phase2e format unknown"
+    },
+    {
+      "id": "ci",
+      "contract": "docs/issue-44-shadow-comparison.md#in-process-operator-integration",
+      "source": "GET /repos/{owner}/{repo}/actions/runs/{run_id} and GET /repos/{owner}/{repo}/commits/{head_sha}/check-runs",
+      "identity": ["workflow run id", "check_runs[].id", "check_runs[].app.id", "head_sha"],
+      "time": ["run and check completion", "read timestamp"],
+      "mapping": "Exact-head required checks -> review_collection.ci; verified run/check IDs and CI digest -> reviewed_ci and current_ci",
+      "access": "Actions read and Checks read; establish trusted required check producer and run association separately",
+      "trust": "caller_attested for CI identity; raw IDs alone do not prove association or base SHA"
+    },
+    {
+      "id": "protection",
+      "contract": "docs/issue-42-final-recheck.md",
+      "source": "Effective base-branch protection and applicable rulesets",
+      "identity": ["repository", "base ref", "base SHA", "effective rules digest"],
+      "time": ["reviewed read timestamp", "later independent refetch timestamp"],
+      "mapping": "Complete effective required-check and write policy -> pr.protected, pr.required_checks, protection_sha256 and final_gate.comparison",
+      "access": "Approved read-only rules view; stop if complete rules require unavailable Administration read or an owner-supplied audited export",
+      "trust": "caller_attested once readback pins match; partial rules remain unknown"
+    },
+    {
+      "id": "ledger_and_replay",
+      "contract": "docs/issue-42-final-recheck.md",
+      "source": "Independent local ledger snapshots and observation history",
+      "identity": ["issue", "pr", "head_sha", "ledger version", "consumed review IDs", "previous PR observation watermark"],
+      "time": ["review and refetch collection time", "TrustedCollection.previous_pr_observed_at"],
+      "mapping": "Observed/current ledger and TrustedCollection replay pins -> ledger, both readback audit summaries and final gate recheck",
+      "access": "Read-only sanitized snapshots and replay history; no production DB connection",
+      "trust": "caller_attested; null watermark or empty history is meaningful only for an independently verified first read"
+    },
+    {
+      "id": "owner_roadmap",
+      "contract": "docs/issue-38-offline-planner.md",
+      "source": "Owner-approved automation plan and roadmap plus current repository snapshot",
+      "identity": ["independent owner", "plan_sha256", "roadmap_sha256", "snapshot digest", "dependency state"],
+      "time": ["owner approval time", "snapshot collection time"],
+      "mapping": "BoundRoadmap and independent pins -> owner_roadmap, planner, attempts, limits and dependencies",
+      "access": "Owner-approved read-only copies; issue metadata read if required",
+      "trust": "caller_attested; repository Markdown alone conveys no owner approval"
+    }
+  ],
+  "readiness": {
+    "source_authentication": ["source owner", "method", "source receipt digest", "cutoff"],
+    "role_permissions": ["Developer scope", "Reviewer read-only and independent", "Publisher isolated, sanitized read views only"],
+    "owner_roadmap_attestation": ["owner approval reference", "pinned plan and roadmap hashes"],
+    "ci_run_identity": ["exact SHA pair", "run ID", "check IDs", "required producers"],
+    "ledger_and_dependencies": ["pinned ledger version", "active PR and head", "dependency state", "replay evidence"],
+    "fresh_final_refetch": ["PR/diff, CI, formal review and protection", "freshness and disjoint read order"],
+    "live_cycle_comparison": ["two or three distinct exact-pair samples", "decisions", "drift and errors"],
+    "secure_storage_retention": ["private report", "approved retention limit and cleanup owner"],
+    "disable_rollback_drill": ["stop standalone invocation", "verify preflight invariants again"],
+    "effective_account": ["host", "effective uid", "roles and service account binding"],
+    "installed_revision": ["owner-approved commit SHA", "approved source manifest", "hash of installed files"],
+    "source_acl_and_ancestors": ["file owner and mode", "all parent ACLs", "trusted mount", "effective read access"],
+    "github_account_scope_audit": ["account and installation IDs", "effective repository and read permissions", "Publisher isolation"],
+    "preflight_evidence_hashes": ["source snapshot hashes", "approved stable artifact hashes"],
+    "postflight_evidence_hashes": ["unchanged saved inputs and stable artifacts", "sanitized report hash"],
+    "service_and_timer_invariance": ["unit/timer configuration and effective user", "pre/post observation and explanations for normal changes"],
+    "resource_budget": ["approved wall time, CPU, RSS, disk and request budget", "observed measurements or unknown"],
+    "independent_audit": ["independent witness", "receipt digest", "UTC cutoff", "abort reason or sign-off"],
+    "secure_channel_and_owner_approval": ["B-0 merged SHA", "separate B-1 approval and secure channel reference"]
+  }
+}
