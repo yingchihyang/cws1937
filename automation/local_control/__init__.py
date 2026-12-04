@@ -338,6 +338,13 @@ class Ledger:
     def transition(self, task_id, target, *, expected_version, operation_key, actor,
                    head_sha=None, request_sync=False):
         """Apply one transition or recover its original version on an exact retry."""
+        return self._transition(
+            task_id, target, expected_version=expected_version, operation_key=operation_key,
+            actor=actor, head_sha=head_sha, request_sync=request_sync,
+        )
+
+    def _transition(self, task_id, target, *, expected_version, operation_key, actor,
+                    head_sha, request_sync, shadow_event=None):
         _validate_text(task_id, 'task ID')
         _validate_text(target, 'target state')
         _validate_text(operation_key, 'operation key')
@@ -350,17 +357,31 @@ class Ledger:
         payload = {'target': target, 'expected_version': expected_version, 'head_sha': head_sha}
         if request_sync:
             payload['request_sync'] = True
+        event_type = 'TRANSITIONED'
+        if shadow_event is not None:
+            event_type = 'SHADOW_TRANSITIONED'
+            payload.update(shadow_event)
         with self._connection(write=True) as db:
-            replay = self._replay(db, task_id, operation_key, actor, 'TRANSITIONED', payload)
+            replay = self._replay(db, task_id, operation_key, actor, event_type, payload)
             if replay is not None:
+                if shadow_event is not None:
+                    raise LedgerError('duplicate shadow event')
                 return replay
             task = self._get(db, task_id)
             if task.version != expected_version:
                 raise LedgerError('stale task version')
+            if shadow_event is not None:
+                previous = db.execute(
+                    "SELECT payload FROM events WHERE task_id = ? AND type = 'SHADOW_TRANSITIONED' "
+                    'ORDER BY version DESC LIMIT 1', (task_id,),
+                ).fetchone()
+                if (previous is not None
+                        and payload['observed_at'] < json.loads(previous['payload'])['observed_at']):
+                    raise LedgerError('out-of-order observation time')
             updated = _next_task(task, target, head_sha)
             if target == 'RUNNING' and self._waiting(db, task_id):
                 raise LedgerError('task has unfinished prerequisites')
-            self._commit_transition(db, updated, operation_key, actor, 'TRANSITIONED', payload)
+            self._commit_transition(db, updated, operation_key, actor, event_type, payload)
             if request_sync:
                 intent = {'task_id': task_id, 'event_version': updated.version,
                           'status': updated.status, 'head_sha': updated.head_sha}
