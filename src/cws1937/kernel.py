@@ -111,6 +111,37 @@ class Action:
 
 
 @dataclass(frozen=True)
+class SupplyObservation:
+    """Committed dispatch inputs for one directed route, in abstract units."""
+
+    tick: int
+    source: str
+    destination: str
+    available_stock: int
+    remaining_capacity: int
+    travel_days: int
+
+
+@dataclass(frozen=True)
+class SupplyProposal:
+    """Request a one-hop dispatch based on the given simulation tick."""
+
+    observed_tick: int
+    source: str
+    destination: str
+    amount: int
+
+    def __post_init__(self) -> None:
+        if type(self.observed_tick) is not int or self.observed_tick < 0:
+            raise ValidationError("invalid observed tick")
+        if any(type(value) is not str or not value.strip()
+               for value in (self.source, self.destination)):
+            raise ValidationError("invalid supply route endpoints")
+        if type(self.amount) is not int or self.amount <= 0:
+            raise ValidationError("transfer must be a positive integer")
+
+
+@dataclass(frozen=True)
 class Delivery:
     source: str
     destination: str
@@ -702,14 +733,42 @@ class Simulation:
                                       {"order_sequence": sequence, "execution_tick": due},
                                       "command.dispatch.v1"))
 
+    @staticmethod
+    def _supply_edge(state: State, source: str, destination: str) -> Edge:
+        for edge in state.edges:
+            if (edge.source, edge.target) == (source, destination):
+                return edge
+        raise ValidationError("no supply route")
+
+    def observe_supply(self, source: str, destination: str) -> SupplyObservation:
+        """Read one route's dispatch inputs for a trusted logistics planner."""
+        with self._lock:
+            state = self._state
+            edge = self._supply_edge(state, source, destination)
+            return SupplyObservation(
+                state.tick, source, destination, state.stocks.get(source, 0),
+                edge.daily_capacity - state.used_capacity.get((source, destination), 0),
+                edge.days,
+            )
+
+    def submit_supply(self, proposal: SupplyProposal) -> None:
+        """Check the observation tick, then validate live stock and route capacity.
+
+        Earlier dispatches in the same tick may change both limits.
+        """
+        if type(proposal) is not SupplyProposal:
+            raise ValidationError("expected a SupplyProposal")
+        with self._lock:
+            if proposal.observed_tick != self._state.tick:
+                raise ValidationError("supply proposal tick does not match current tick")
+            self.move_supply(proposal.source, proposal.destination, proposal.amount)
+
     def move_supply(self, source: str, destination: str, amount: int) -> None:
         """Dispatch supply over one directed edge, obeying daily capacity."""
         if type(amount) is not int or amount <= 0:
             raise ValidationError("transfer must be a positive integer")
         with self._transition() as state:
-            edge = next((e for e in state.edges if (e.source, e.target) == (source, destination)), None)
-            if edge is None:
-                raise ValidationError("no supply route")
+            edge = self._supply_edge(state, source, destination)
             if state.stocks.get(source, 0) < amount:
                 raise ValidationError("insufficient stock")
             route = (source, destination)
