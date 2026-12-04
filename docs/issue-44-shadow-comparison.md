@@ -1,85 +1,160 @@
-# Issue #44 offline shadow comparison
+# Issue #44 shadow comparison runbook
 
-The Stage A comparison reads one to three sanitized cycle documents. It runs
-the LF03B head verifier and the v4-02 review evidence inspector for each
-cycle at the same declared cutoff and freshness limit. It compares repository,
-Issue, PR, branch, head and provenance, and flags a conflicting v4 review
-verdict when LF03B verifies approval for the same scope. LF03B supplies no
-base pin or formal review ID to cross-check. Duplicate LF03B scopes and
-repeated v4 review IDs within a repository and PR are flagged within the
-invocation.
+Stage A provides an opt-in, read-only comparator for one to three sanitized
+samples. The authoritative v3.1 Controller, phase2e Reviewer, and Publisher
+continue their existing workflows. Every result carries `authorization: NONE`
+and `host_validation: not_run`. Review #6198115712 on PR #45 requested the
+in-process handoff, action bridge, audit fields, adversarial coverage, and
+readiness procedure described here.
 
-## Prepare and compare sanitized observations
+## Prepare a sample
 
-Use the [LF03B source contract](issue-36-head-verification.md#operator-evidence-bridge)
+Use the [LF03B evidence contract](issue-36-head-verification.md#operator-evidence-bridge)
 and the [v4-02 collection contract](issue-40-review-evidence.md#version-1-collection).
-Select the expected target independently from both exports. Each version 1
-cycle has exactly these fields.
+Select the target independently of the exports. Keep the clocks comparable
+and record the collection cutoff and freshness bound. A version 1 cycle
+document has exactly these fields.
 
 | Field | Contents |
 | --- | --- |
 | `schema_version` | Integer 1 |
 | `expected` | LF03B expected pins, including declared provenance |
-| `exports` | LF03B map from role names to the inline export objects. Omit an unavailable role or use null. |
+| `exports` | LF03B role map with inline export objects. Omit an unavailable role or use null. |
 | `review_collection` | Inline v4-02 collection with explicit nulls for unavailable PR, review or CI observations |
 
-Keep the inputs in an operator-owned mode-0700 directory with trusted parent
-paths. The CLI accepts regular files up to 16 KiB, owned by the effective
-user and inaccessible to group and other users. It rejects final-component
-input symlinks and duplicate JSON keys. Record only the fields admitted
-by the two contracts. Exclude credentials, environment data, URLs, private
-paths and raw body text before exporting. Use sanitized repository-relative
-change paths where v4-02 requires them. The report retains the supplied
-numeric review and reviewer IDs, which also belong in private storage.
+Run the JSON-only path with private files on an operator-controlled machine.
 
 ```sh
-python3.12 -B -m automation.controller_v4.shadow_compare \
-  --cycle first.json --cycle second.json --check
 python3.12 -B -m automation.controller_v4.shadow_compare \
   --cycle first.json --cycle second.json --output comparison.json
 ```
 
-Use a private terminal for `--check`, which prints the JSON without writing
-a file. Output mode publishes a complete mode-0600 file and refuses any
-existing destination. Expect exit 3 for inconclusive evidence, 1 for a
-detected conflict, and 2 for invalid inputs or an output error. A clean
-LF03B result can coexist with an unattested v4 result. Every report has
-`authorization: NONE`, every advisory action is `STOP`, and the
-v3.1 observed action remains null because LF03B approval is evidence of a
-review outcome. Source hashes bind the supplied content. The report gives
-declared source ages, validated SHA pins and reason codes. Re-run with
-identical sanitized files to check determinism.
+Use `--check` in a private terminal to print instead. Inputs must be regular
+files of at most 16 KiB, owned by the effective user and inaccessible to group
+and other users. Use a mode-0700 directory and trusted parent paths. The CLI
+rejects final-component symlinks and duplicate JSON keys, and atomically
+creates its mode-0600 output. An existing destination is an error. CLI exit
+codes are 3 for inconclusive, 1 for a conflict, and 2 for invalid input or
+output failure. The CLI cannot supply a trusted handoff, so its actions stay
+at `STOP` and observed v3.1 actions stay null.
 
-The CLI is opt-in. Disable it by ceasing invocation. Keep sanitized inputs
-and reports privately for up to seven days, subject to a shorter owner
-retention policy. Stop on a suspected secret, crossed permissions, unexpected
-pins, stale or conflicting evidence, or signs of a production mutation.
-Withhold affected reports and use the existing incident procedure.
+## In-process operator integration
 
-## Test evidence and remaining acceptance
+An independently trusted host collects the read views and calls
+`compare_cycles(cycles, handoffs=(...))` with a `ShadowHandoff` or `None` per
+cycle. The comparator performs no collection or execution. The host can
+omit the whole tuple to disable attested evaluation. Treat
+`TrustedCollection`, `TrustedGate`, the handoff, and all hash pins as caller
+assertions. Authentication occurs at the read surfaces, before any pin is
+constructed. Never deserialize trust objects from a submitted cycle, a raw
+review body, or an actor's self-report.
+
+1. Independently confirm the expected repository, Issue, PR, branch, full
+   head and base, and LF03B task. Check source ownership, event provenance,
+   freshness and completeness for each LF03B role. Pin
+   `observation_sha256([expected, exports])`.
+2. Collect the phase2e formal review through a read-only surface and normalize
+   its effective verdict, numeric review and reviewer IDs, submission time,
+   exact head/base and changes. Verify the review is current, independent,
+   neither dismissed nor superseded, and unused in the relevant ledger. Pin
+   the reviewed collection and its full `reviewer_readback` envelope using the
+   v4-03 contract.
+3. Independently pin the owner-approved roadmap and collect the active issue
+   snapshot and both ledger reads. Pin the observed ledger at review and the
+   current ledger and snapshot at final evaluation. Check active PR, head,
+   attempt/revision counts and completed dependencies.
+4. Obtain a later `publisher_refetch` read view with checked time and current
+   PR state, protection digest, CI and review. Use a sanitized readback from
+   the operator-approved surface. The actual privileged Publisher remains
+   outside the harness. For each view, supply a CI observation digest, run ID
+   and a tuple of `(check_name, numeric_check_id)` pairs sorted by name.
+   Independently verify completion, required check identities, run identity
+   and the full SHA pair. When unavailable, leave the CI identity pin null.
+5. Where a trusted v3.1 decision record exists, use the action bridge below.
+   Collect it separately from LF03B consistency evidence and the v4 decision.
+
+Verify effective permissions before asserting them. Keep publisher credentials
+with `cwspublisher` and away from `cwsagent` and the comparator. Confirm
+`cwsreviewer` can read only and cannot authorize itself. Confirm
+`cwspublisher` alone has privileged write capability and never consumes or
+executes shadow output. Audit actual account identities, service execution
+users, token scopes and read-view access from authorized surfaces. Keep the
+permissions evidence privately and record the collection time and method.
+
+### v3.1 action bridge
+
+The optional version 1 `legacy_action` object accepts exactly
+`schema_version`, `source` (`v3.1_controller_action`), its independently
+verified positive numeric `controller_id`, `target_sha256` for the whole
+v4 target, `lf03b_sha256`, matching `provenance`, UTC `observed_at`, and
+`action`. Supply the independently established controller ID and digest
+separately as `legacy_controller_id` and `legacy_action_sha256`. The action
+must have been observed by the cutoff and within its freshness window.
+
+Normalize to `REVISE` for a Controller revision decision, `HUMAN_MERGE_GATE`
+for an explicit handoff to human merge review, `WAIT` for a recorded
+deferral, or `STOP` for a recorded halt. Leave the observation null if the
+record has no unambiguous equivalent. LF03B PASS establishes pinned head
+evidence under its own rules. It supplies neither a Controller decision
+nor a formal review ID to compare against v4. An LF03B gap limited to
+unavailable approval permits evaluating a separately attested revision
+handoff. Other unresolved LF03B gaps stop the handoff.
+
+## Read and retain the report
+
+Report schema 2 records the SHA pair and attestation of the base separately,
+source hashes and ages, both CI identity views, the formal review pin,
+owner roadmap hashes, ledger version, budgets, dependencies, caller-reported
+permissions, and the final gate result. Review and CI ages are computed from
+the declared cutoffs. Fields with unavailable evidence are null and appear
+in the gap list. Synthetic assertions remain synthetic. `COMPARED` means
+all samples contain matching comparable actions. `UNKNOWN` covers an
+incomplete comparison, and `BLOCKED` identifies conflicts or a final gate
+denial. `REVISE` remains advisory even when the final gate denies merge.
+Repeats are checked within the submitted series and against host-supplied
+review history. The harness keeps no replay state.
+
+Export only fields admitted by the contracts. Exclude credentials,
+credential-bearing URLs, private filesystem paths, raw issue and review
+bodies, and environment data from exports. Where the planner needs issue
+text for its existing hash check, keep it in the private in-process snapshot.
+Reports retain numeric IDs, hashes, and timestamps. Keep sanitized inputs,
+private snapshots and reports accessible only to the authorized operator.
+Use up to seven days of retention, subject to a shorter owner policy. Withhold
+affected reports if a secret, crossed permissions or unexpected state change
+is suspected, and follow the existing incident procedure.
+
+## Stage B readiness for pkrocky09a
+
+Stage B requires exact-SHA green CI, independent formal review, human merge,
+separate owner authorization and a secure channel. Complete checks against
+actual authorized observations. All start at `not_run`.
+
+| Check | Evidence to retain |
+| --- | --- |
+| Source authentication | Role-specific source receipts and freshness bounds |
+| Role permissions | Effective account, scopes, read-view and isolated-write audit |
+| Owner roadmap attestation | Independently verified owner roadmap and plan digests |
+| CI run identity | Exact-pair run and check IDs for each reviewed and refetched view |
+| Ledger and dependencies | Pinned ledger version, counters, dependency state, active PR and head |
+| Fresh final refetch | Protection, diff, review, and CI readbacks after the reviewed cutoff |
+| Live cycle comparison | Two or three distinct exact-pair samples with both observed actions and dispositions |
+| Secure storage and retention | Directory/file modes, access review and recorded retention |
+| Disable and rollback drill | Stop the comparator and confirm the authoritative workflows are unaffected |
+
+Collect two or three distinct cycles with this same procedure. For each,
+record source timestamps, decisions, reason codes, drift and gaps, and any
+measured collection latency or errors. Re-run the sanitized inputs and pins
+to check determinism. A cycle passes the action comparison only with a
+verified matching action and no unexpected drift or unresolved evidence
+gap. Treat missing data as inconclusive. Stop immediately for crossed
+permissions, stale or conflicting pins, unexpected workflow changes or any
+production mutation. Disable by ceasing comparator invocations and dropping
+the in-process handoff. Verify that v3.1, phase2e and Publisher still follow
+their existing paths. Retain the redacted drill result for owner sign-off.
+Stage C requires separate authorization and an Issue/PR. The offline tests
+provide software verification only.
 
 ```sh
 PYTHONPATH=src python3.12 -B -m unittest discover -s tests -p test_controller_v4_shadow_compare.py
 ```
-
-The test fixture constructs two fictional cycles from the authored LF03B
-revision chain and fictional v4 observations. It exercises a consistent head
-and approval, followed by a contradictory review verdict on a distinct PR.
-The fixture IDs, SHA values and timestamps are synthetic software evidence.
-
-Stage A still needs the trusted planner, supervisor and final-gate handoff,
-independent base and CI run/check identities, the observed v3.1 action,
-owner and ledger evidence, and coverage of final refetch races and review
-revocation. The current report detects repeats within its input only.
-Source and role authentication, clock comparability and effective permissions
-require an authorized collector. The comparison has no trust channel.
-Hosted exact-SHA CI, independent formal review and human merge are pending.
-
-Stage B requires separate owner approval and a secure channel after Stage A.
-Before real collection, audit the role-specific read views and permissions
-on `pkrocky09a`. Keep Publisher credentials with `cwspublisher`, keep
-`cwsreviewer` read-only, and prevent shadow output from being used by the
-Publisher. The v3.1 workflow remains authoritative. Collect two or three
-distinct SHA-pinned observations, independently verify sources, resolve
-discrepancies, and document a disable drill before seeking owner sign-off.
-All report checklist items are `not_run`. Stage C requires its own decision.

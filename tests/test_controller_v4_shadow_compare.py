@@ -2,6 +2,8 @@
 
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from copy import deepcopy
+from dataclasses import replace
+from datetime import datetime, timedelta
 from io import StringIO
 import json
 from pathlib import Path
@@ -9,7 +11,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from automation.controller_v4.shadow_compare import compare_cycles, main
+from automation.controller_v4.final_gate import TrustedGate
+from automation.controller_v4.final_recheck import TrustedRecheck
+from automation.controller_v4.review_evidence import (
+    TrustedCollection, TrustedSupervisorState, observation_sha256,
+)
+from automation.controller_v4.shadow_compare import ShadowHandoff, compare_cycles, main
+from automation.controller_v4.synthetic import fixture_roadmap
 from test_head_evidence import AT, PINS, exports
 
 
@@ -48,6 +56,84 @@ def synthetic_cycle(issue_offset=0):
             "review_collection": collection}
 
 
+def shift(timestamp, seconds):
+    return (datetime.fromisoformat(timestamp) + timedelta(seconds=seconds)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+
+def retarget(collection, field, value):
+    for record in (collection, *(collection[role] for role in ("pr", "review", "ci"))):
+        record["target"][field] = value
+    if field == "head_sha":
+        collection["ci"]["checks"][0][field] = value
+
+
+def integrated_fixture(*, later=False):
+    cycle = synthetic_cycle(8965)
+    collection = cycle["review_collection"]
+    if later:
+        head = cycle["expected"]["head_sha"]
+        for export in cycle["exports"].values():
+            for event in export["events"]:
+                if event.get("head_sha") == head:
+                    event["head_sha"] = "d" * 40
+        cycle["expected"]["head_sha"] = "d" * 40
+        retarget(collection, "head_sha", "d" * 40)
+        retarget(collection, "base_sha", "e" * 40)
+        collection["review"]["id"] += 1
+        collection["as_of"] = shift(AT, 10)
+        for role in ("pr", "review", "ci"):
+            collection[role]["observed_at"] = collection["as_of"]
+    reviewed = {"schema_version": 1, "source": "reviewer_readback", "pr_state": "open",
+                "protection_sha256": "1" * 64, "collection": collection}
+    current = deepcopy(reviewed) | {"source": "publisher_refetch"}
+    latest = current["collection"]
+    latest["as_of"] = shift(collection["as_of"], 5)
+    for role in ("pr", "review", "ci"):
+        latest[role]["observed_at"] = latest["as_of"]
+
+    target = collection["target"]
+    revision = json.loads((Path(__file__).parent / "fixtures/controller_v4/revision.json")
+                          .read_text(encoding="utf-8"))
+    snapshot = dict(revision["snapshot"], active_prs=[target["pr"]])
+    ledger = dict(revision["current_ledger"], pr=target["pr"], author=101, reviews=[],
+                  head_sha=target["head_sha"], version=5 if later else 4)
+    binding = fixture_roadmap()
+    lf03b = observation_sha256([cycle["expected"], cycle["exports"]])
+    action = {
+        "schema_version": 1, "source": "v3.1_controller_action", "controller_id": 104,
+        "action": "HUMAN_MERGE_GATE", "observed_at": collection["as_of"],
+        "provenance": "synthetic", "target_sha256": observation_sha256(target),
+        "lf03b_sha256": lf03b,
+    }
+    host = ShadowHandoff(reviewed, current, binding, snapshot, ledger, deepcopy(ledger),
+                         None, lf03b, legacy_action=action,
+                         legacy_action_sha256=observation_sha256(action), legacy_controller_id=104)
+    return cycle, attest(host)
+
+
+def attest(host):
+    old, new = (view["collection"] for view in (host.reviewed, host.current))
+
+    def collection_pin(value):
+        return TrustedCollection(observation_sha256(value), 101, 103, 102, frozenset(), None)
+
+    def ci_pin(value):
+        if value["ci"] is not None:
+            return observation_sha256(value["ci"]), 123, (("Python tests", 456),)
+        return None
+
+    recheck = TrustedRecheck(observation_sha256(host.reviewed), observation_sha256(host.current),
+                             collection_pin(old), collection_pin(new), new["as_of"], True)
+    state = TrustedSupervisorState(observation_sha256(new["target"]),
+                                   observation_sha256(host.snapshot),
+                                   observation_sha256(host.current_ledger))
+    gate = TrustedGate(recheck, 103, True, observation_sha256(host.observed_ledger),
+                       state, host.binding.pins)
+    return replace(host, gate=gate, reviewed_ci=ci_pin(old), current_ci=ci_pin(new))
+
+
 class ShadowComparisonTests(unittest.TestCase):
     def test_normal_and_adversarial_cycles_are_deterministic_and_redacted(self):
         normal, adversarial = synthetic_cycle(), synthetic_cycle(1)
@@ -60,7 +146,7 @@ class ShadowComparisonTests(unittest.TestCase):
             report = compare_cycles(inputs)
             self.assertEqual(report, compare_cycles(inputs))
         self.assertEqual(inputs, before)
-        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(report["status"], "UNKNOWN")
         self.assertEqual(report["authorization"], "NONE")
         self.assertEqual(set(report["host_validation_checks"].values()), {"not_run"})
         accepted, rejected = report["cycles"]
@@ -68,7 +154,8 @@ class ShadowComparisonTests(unittest.TestCase):
         self.assertEqual(accepted["review_evidence"]["status"], "UNKNOWN")
         self.assertIsNone(accepted["legacy_action"])
         self.assertEqual(accepted["v4_advisory_action"], "STOP")
-        self.assertEqual(rejected["cross_source_drift"], ["review_verdict_mismatch"])
+        self.assertEqual(rejected["cross_source_drift"], [])
+        self.assertEqual(rejected["comparison"], "INCONCLUSIVE")
         self.assertNotIn("docs/fixture-private.txt", json.dumps(report))
         self.assertNotIn("fixture-worker", json.dumps(report))
 
@@ -87,6 +174,156 @@ class ShadowComparisonTests(unittest.TestCase):
         repeated = compare_cycles([cycle, cycle])
         self.assertEqual(repeated["status"], "BLOCKED")
         self.assertEqual(repeated["series_conflicts"], ["duplicate_cycle", "repeated_review_id"])
+
+    def test_attested_series_reports_pins_and_compares_actions(self):
+        first, first_host = integrated_fixture()
+        second, second_host = integrated_fixture(later=True)
+        inputs = [first, second]
+        hosts = (first_host, second_host)
+        before = deepcopy((inputs, hosts))
+        with ExitStack() as stack:
+            for forbidden in ("socket.socket", "subprocess.Popen", "sqlite3.connect",
+                              "builtins.open", "io.open", "os.open", "os.link", "os.replace"):
+                stack.enter_context(patch(forbidden, side_effect=AssertionError(forbidden)))
+            result = compare_cycles(inputs, handoffs=hosts)
+            self.assertEqual(result, compare_cycles(inputs, handoffs=hosts))
+        self.assertEqual((inputs, hosts), before)
+        self.assertEqual(result["status"], "COMPARED")
+        self.assertEqual(result["authorization"], "NONE")
+        self.assertEqual(set(result["host_validation_checks"].values()), {"not_run"})
+        for cycle, version in zip(result["cycles"], (4, 5)):
+            self.assertEqual(cycle["comparison"], "MATCH")
+            self.assertEqual(cycle["ledger"]["version"], version)
+            self.assertEqual(cycle["attempts"], 1)
+            self.assertEqual(cycle["dependencies"], [])
+            self.assertEqual(cycle["current_ci"]["run_id"], 123)
+            self.assertEqual(cycle["current_ci"]["checks"][0]["id"], 456)
+            self.assertEqual(cycle["verified_base_sha"], cycle["target"]["base_sha"])
+            self.assertEqual(cycle["data_gaps"], [])
+        for private in ("Synthetic CLI issue", "fixture-private.txt", "fixture-worker"):
+            self.assertNotIn(private, json.dumps(result))
+
+        action = second_host.legacy_action | {"action": "WAIT"}
+        second_host = replace(second_host, legacy_action=action,
+                              legacy_action_sha256=observation_sha256(action))
+        drift = compare_cycles(inputs, handoffs=(first_host, second_host))
+        self.assertEqual(drift["status"], "BLOCKED")
+        self.assertEqual(drift["cycles"][1]["cross_source_drift"], ["controller_action_mismatch"])
+
+    def test_revision_requires_a_separate_observed_controller_decision(self):
+        cycle, host = integrated_fixture()
+        cycle["exports"]["reviewer"]["events"][-1]["decision"] = "REQUEST_CHANGES"
+        for view in (host.reviewed, host.current):
+            view["collection"]["review"]["decision"] = "REQUEST_CHANGES"
+        digest = observation_sha256([cycle["expected"], cycle["exports"]])
+        action = host.legacy_action | {"lf03b_sha256": digest, "action": "REVISE"}
+        host = attest(replace(host, lf03b_sha256=digest, legacy_action=action,
+                              legacy_action_sha256=observation_sha256(action)))
+        report = compare_cycles([cycle], handoffs=(host,))["cycles"][0]
+        self.assertEqual(report["legacy_head_evidence"]["reasons"], ["approval_unavailable"])
+        self.assertEqual(report["comparison"], "MATCH")
+        self.assertEqual(report["v4_advisory_action"], "REVISE")
+        self.assertEqual(report["final_gate"]["decision"], "DENY")
+        self.assertEqual(report["final_gate"]["authorization"], "NONE")
+        for changed in (
+            replace(host, legacy_action_sha256="0" * 64),
+            replace(host, legacy_action=None),
+        ):
+            report = compare_cycles([cycle], handoffs=(changed,))["cycles"][0]
+            self.assertEqual(report["comparison"], "INCONCLUSIVE")
+            self.assertIsNone(report["legacy_action"])
+            self.assertIn("legacy_action_unattested", report["data_gaps"])
+
+    def test_attested_series_stops_on_final_refetch_conflicts(self):
+        first, first_host = integrated_fixture()
+        for case in ("head", "base", "rules", "diff", "failed", "pending", "missing_ci",
+                     "stale", "revoked", "superseded", "replayed", "race", "ci_identity"):
+            with self.subTest(case=case):
+                second, host = integrated_fixture(later=True)
+                final = host.current["collection"]
+                if case in ("head", "base"):
+                    retarget(final, case + "_sha", "f" * 40)
+                elif case == "rules":
+                    host.current["protection_sha256"] = "2" * 64
+                elif case == "diff":
+                    change = {"kind": "add", "path": "docs/changed.md", "previous_path": None}
+                    for role in ("pr", "review"):
+                        final[role]["changed_files"] = [*final[role]["changed_files"], change]
+                elif case in ("failed", "pending"):
+                    final["ci"]["checks"][0]["status"] = {"failed": "failure",
+                                                          "pending": "pending"}[case]
+                elif case == "missing_ci":
+                    final["ci"] = None
+                elif case == "stale":
+                    final["max_age_seconds"] = 1
+                elif case == "revoked":
+                    final["review"] = None
+                elif case == "superseded":
+                    final["review"]["id"] += 1
+                elif case == "race":
+                    host.current["pr_state"] = "merged"
+                if case != "race":
+                    host = attest(host)
+                if case == "replayed":
+                    pins = host.gate.recheck
+                    current = replace(pins.current_collection,
+                                      seen_review_ids=frozenset({final["review"]["id"]}))
+                    host = replace(host, gate=replace(
+                        host.gate, recheck=replace(pins, current_collection=current)))
+                elif case == "ci_identity":
+                    digest, _, checks = host.current_ci
+                    host = replace(host, current_ci=(digest, 124, checks))
+                reason = {
+                    "head": "head_sha_drift", "base": "base_sha_drift",
+                    "rules": "branch_protection_drift", "diff": "diff_scope_drift",
+                    "failed": "current_required_ci_unverified",
+                    "pending": "current_required_ci_unverified",
+                    "missing_ci": "current_observation_missing", "stale": "current_review_stale",
+                    "revoked": "current_observation_missing", "superseded": "review_drift",
+                    "replayed": "current_review_id_replayed", "race": "recheck_pin_mismatch",
+                    "ci_identity": "ci_identity_drift",
+                }[case]
+                result = compare_cycles([first, second], handoffs=(first_host, host))
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertEqual(result["cycles"][0]["comparison"], "MATCH")
+                self.assertEqual(result["cycles"][1]["v4_advisory_action"], "STOP")
+                self.assertEqual(result["cycles"][1]["v4_reason"], reason)
+
+    def test_authentication_state_and_disable(self):
+        cycle, host = integrated_fixture()
+        for reason, changes in (
+            ("owner_roadmap_unattested", {"owner_roadmap_pins": None}),
+            ("publisher_identity_unconfirmed", {"publisher_identity": 102}),
+            ("reviewer_permission_unconfirmed", {"reviewer_permission_confirmed": False}),
+        ):
+            with self.subTest(reason=reason):
+                changed = replace(host, gate=replace(host.gate, **changes))
+                self.assertEqual(compare_cycles([cycle], handoffs=(changed,))["cycles"][0]
+                                 ["v4_reason"], reason)
+        pins = host.gate.recheck
+        forged = replace(pins.current_collection, reviewer=103)
+        changed = replace(host, gate=replace(host.gate, recheck=replace(
+            pins, current_collection=forged)))
+        self.assertEqual(compare_cycles([cycle], handoffs=(changed,))["cycles"][0]["v4_reason"],
+                         "current_reviewer_not_independent")
+        changed = attest(replace(host, current_ledger=host.current_ledger | {"version": 6}))
+        self.assertEqual(compare_cycles([cycle], handoffs=(changed,))["cycles"][0]["v4_reason"],
+                         "ledger_drift")
+        changed = deepcopy(host)
+        changed.snapshot["issues"][0]["attempts"] = 2
+        self.assertEqual(compare_cycles([cycle], handoffs=(attest(changed),))["cycles"][0]
+                         ["v4_reason"], "revision_budget_exhausted")
+        changed = replace(host, lf03b_sha256="0" * 64)
+        self.assertEqual(compare_cycles([cycle], handoffs=(changed,))["cycles"][0]["v4_reason"],
+                         "lf03b_pin_mismatch")
+        changed = replace(host, legacy_controller_id=999)
+        unknown = compare_cycles([cycle], handoffs=(changed,))["cycles"][0]
+        self.assertIsNone(unknown["legacy_action"])
+        self.assertEqual(unknown["comparison"], "INCONCLUSIVE")
+        disabled = compare_cycles([cycle])["cycles"][0]
+        self.assertEqual(disabled["comparison"], "INCONCLUSIVE")
+        self.assertEqual(disabled["v4_advisory_action"], "STOP")
+        self.assertIsNone(disabled["legacy_action"])
 
     def test_cli_private_create_only_and_check(self):
         with tempfile.TemporaryDirectory() as directory:
