@@ -2,10 +2,11 @@
 
 from .kernel import (
     Action, AuthorityError, Delivery, Edge, Event, Formation, InvariantError,
-    Simulation, State, Stockpile, ValidationError,
+    Simulation, State, Stockpile, SupplyObservation, SupplyProposal, ValidationError,
 )
 
 __all__ = [
     "Action", "AuthorityError", "Delivery", "Edge", "Event", "Formation",
-    "InvariantError", "Simulation", "State", "Stockpile", "ValidationError",
+    "InvariantError", "Simulation", "State", "Stockpile", "SupplyObservation",
+    "SupplyProposal", "ValidationError",
 ]
