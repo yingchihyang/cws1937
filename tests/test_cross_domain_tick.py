@@ -1,0 +1,137 @@
+from dataclasses import replace
+from io import StringIO
+import json
+
+import pytest
+
+from cws1937 import (
+    Action, Edge, Formation, MultiHopSupplyProposal, Simulation, State,
+    SupplyProductionProposal, ValidationError,
+)
+from cws1937.scheduler import Cadence, CounterTransition, Submodel, SubmodelSchedule
+
+
+def assumed_input(name):
+    return {
+        "input_id": f"synthetic-{name}",
+        "version": "1",
+        "source_id": "tests/test_cross_domain_tick.py",
+        "provenance_class": "assumed",
+        "confidence": None,
+        "method": "Hand-authored synthetic values for software verification.",
+    }
+
+
+def daily_rate(kind, entity):
+    return {
+        **assumed_input(f"{kind}-{entity}"),
+        "entity_id": entity,
+        "unit": "abstract-supply-units/day",
+        "valid_from": "2000-01-01",
+        "valid_to": "2000-01-31",
+        "basis": "scenario-override",
+        "value": 2 if kind == "production" else 1,
+    }
+
+
+def test_five_tick_supply_and_movement_replay():
+    # Assume synthetic topology, latencies, capacities, force sizes, zero opening
+    # supply, and a closure on tick 2. The dates above are fixture metadata.
+    production = daily_rate("production", "origin")
+    closure = assumed_input("relay-front-closure")
+    sim = Simulation(
+        State(
+            edges=(Edge("origin", "relay", 1, 2), Edge("relay", "front", 1, 2)),
+            formations={
+                "bravo": Formation("bravo", "owner", "relay", 1),
+                "alpha": Formation("alpha", "owner", "front", 1),
+            },
+        ),
+        daily_supply_production=[production],
+        daily_demand=[daily_rate("demand", name) for name in ("bravo", "alpha")],
+        edge_disruptions=[{
+            "source": "relay", "target": "front", "capacity": 0,
+            "start_tick": 2, "end_tick": 3, "provenance": closure,
+        }],
+        schedule=SubmodelSchedule({Submodel.INDUSTRY: Cadence(1, 1)}),
+        transitions={Submodel.INDUSTRY: CounterTransition("synthetic", 1)},
+        counters={"synthetic": 0},
+    )
+    start = sim.checkpoint()
+    credit = SupplyProductionProposal(
+        "synthetic-explicit-credit", 0, 1, "industry", "origin", 2,
+        production["input_id"], production["version"], production["source_id"],
+    )
+    demand = "daily_supply_demand_resolved"
+    produced = "supply_produced"
+    counter = "submodel_committed"
+
+    def check_tick(run, tick, kinds, outcomes, physical_supply):
+        state = run.state
+        assert state.tick == tick
+        events = [event for event in state.events if event.tick == tick]
+        assert [event.kind for event in events] == kinds
+        assert [(event.inputs["formation_id"], event.outputs["status"])
+                for event in events if event.kind == demand] == outcomes
+        assert state.total_supply() == physical_supply
+        assert state.total_supply() + sum(
+            event.outputs["consumed"] for event in state.events if event.kind == demand
+        ) == sum(
+            event.outputs["produced"] for event in state.events if event.kind == produced
+        )
+        assert sum(unit.troops for unit in state.formations.values()) == 2
+
+    both_short = [("alpha", "shortage"), ("bravo", "shortage")]
+    tail = [produced, demand, demand, counter]
+    sim.advance_with_supply_production(Submodel.INDUSTRY, (credit,))
+    check_tick(sim, 1, tail, both_short, 2)
+    assert sim.state.stocks == {"origin": 2}
+    sim.submit_multi_hop_supply(MultiHopSupplyProposal(1, ("origin", "relay", "front"), 2))
+    assert sim.state.total_supply() == 2
+    assert sim.state.stocks == {"origin": 0}
+
+    sim.advance()
+    check_tick(sim, 2, ["multi_hop_arrived", "multi_hop_waited", *tail], both_short, 4)
+    assert sim.state.routed_shipments[0].arrival_tick is None
+    assert sim.state.stocks == {"origin": 2}
+    sim.submit(Action("owner", "bravo", "front"))
+    midpoint = sim.checkpoint()
+    resumed = Simulation.from_checkpoint(midpoint)
+
+    for run, initial in ((sim, start), (resumed, midpoint)):
+        # Production validation runs after the staged shipment and movement
+        # order have been tentatively processed. Rejection rolls both back.
+        duplicate = replace(credit, observed_tick=2, tick=3)
+        with pytest.raises(ValidationError, match="duplicate production proposal ID"):
+            run.advance_with_supply_production(Submodel.INDUSTRY, (duplicate,))
+        assert run.checkpoint() == midpoint
+
+        retry = replace(duplicate, proposal_id="synthetic-retry-credit")
+        run.advance_with_supply_production(Submodel.INDUSTRY, (retry,))
+        check_tick(run, 3, ["multi_hop_entered", "movement_started", produced, demand, counter],
+                   [("alpha", "shortage")], 6)
+        assert run.state.routed_shipments[0].arrival_tick == 4
+        assert run.state.formations["bravo"].location == "relay"
+
+        run.advance()
+        check_tick(run, 4, ["multi_hop_delivered", "movement_arrived", *tail],
+                   [("alpha", "consumed"), ("bravo", "consumed")], 6)
+        assert run.state.formations["bravo"].location == "front"
+        assert not run.state.routed_shipments
+        assert run.state.stocks == {"origin": 6, "front": 0}
+
+        run.advance()
+        check_tick(run, 5, tail, both_short, 8)
+
+        output = StringIO()
+        digest = run.write_ledger(output, run_id="synthetic-ticks", scenario_id="synthetic-chain",
+                                  scenario_inputs=[assumed_input("world"), closure])
+        ledger = json.loads(output.getvalue())
+        assert all(record["provenance_class"] == "assumed" for record in ledger["scenario_inputs"])
+        assert [event["sequence"] for event in ledger["events"]] == list(range(len(run.state.events)))
+        ticks = [event["tick"] for event in ledger["events"]]
+        assert ticks == sorted(ticks)
+        replay = Simulation.replay_ledger(initial, ledger, expected_ledger_digest=digest)
+        assert replay.checkpoint() == run.checkpoint()
+
+    assert resumed.checkpoint() == sim.checkpoint()
