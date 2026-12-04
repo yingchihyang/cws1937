@@ -23,8 +23,9 @@ position in the tick and draws only from local stock.
 
 The schedule is fixed trusted configuration. The optional, versioned
 `edge_disruptions` checkpoint section preserves the schedule, rule ID and
-its provenance. Ledger replay re-evaluates entry capacity from the supplied
-starting checkpoint. Existing shipment events record entry, waiting and
+its provenance. Ledger export automatically includes the schedule's
+provenance in `scenario_inputs`. Ledger replay re-evaluates entry capacity
+from the supplied starting checkpoint. Existing shipment events record entry, waiting and
 arrival. Window boundaries do not emit separate events. Player policy
 observations and actions retain their movement contract and expose no schedule.
 The capacity rule covers supply shipments only.

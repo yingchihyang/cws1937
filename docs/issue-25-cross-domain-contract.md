@@ -79,11 +79,22 @@ Current shortage events have no military effectiveness or behavior effects.
   before publication preserves the previous checkpoint and event history.
   Current daily transitions use no RNG draws. External actions and
   persistence across crashes are outside tick rollback.
-- Ledger export automatically gathers demand and production provenance.
-  Disruption provenance is in the checkpoint, while the top-level
-  `scenario_inputs` needs the caller to supply it. The fixture supplies
-  it explicitly. A follow-up should specify and test automatic collection
-  and conflict checks across all configured sources.
+- The trusted scenario configuration owns daily demand, Industry production
+  and edge disruption provenance. The kernel collects these records on
+  construction and restore. Ledger export merges them with optional
+  caller-supplied records. Records are keyed and sorted by
+  `(input_id, version)`. Identical full canonical JSON records collapse to
+  one entry. Different records sharing an identity raise a validation
+  error. Domain configuration still enforces its own rate and schedule
+  uniqueness rules.
+- Demand and production events link to the input identity and source ID.
+  Disruption provenance links to its edge and interval through the
+  checkpoint's versioned schedule and rule ID. Shipment events record
+  progression without attributing individual capacity decisions to
+  particular windows. Caller-supplied records are trusted host metadata.
+  Replay checks consistency with configured inputs and regenerated
+  events. Authenticity requires an independently trusted checkpoint or
+  ledger digest, and source credibility requires separate review.
 
 ## Verification and remaining acceptance
 
@@ -102,10 +113,12 @@ prototype coverage, and **2** means exercised for the reviewed slice.
 | --- | --- | --- |
 | Architecture and specification | 2 | Ownership and phase rules captured and exercised for the reviewed sequence. Host arbitration and future physical field conflicts remain unspecified. |
 | Implementation of current interactions | 2 | The integrated scenario covers supply, movement, production, demand, scheduler counter order and rollback. Other timing and contention combinations remain in focused tests or future work. |
-| Event provenance and recovery maturity | 1 | Checkpoint and ledger parity exercised. Disruption provenance export and cross-input identity conflicts need a bounded follow-up. General request deduplication and migration policy also remain open. |
+| Event provenance and recovery maturity | 1 | Automatic provenance closure, cross-domain conflicts, and replay from both checkpoint anchors are exercised. Legacy ledger migration, general request deduplication, and independent verification of the event prefix in a supplied resume checkpoint remain open. |
 | External trust and military feedback | 0 | External producer authentication and military effects from supply shortages remain open. |
 | Historical evidence and calibration | 0 | No source-linked historical rates, disruptions or outcomes tested here. Calibration and held-out validation remain open. |
 
-The missing automatic disruption provenance and conflict checks are a
-candidate follow-up issue. This local review leaves GitHub issue filing
-pending.
+Issue #27 retains the checkpoint and ledger schema versions. Older
+checkpoints that pass the unified identity check can be restored. Legacy v3
+ledgers can replay if their provenance list already matches the canonical
+collection. Ledgers with older ordering or missing disruption provenance
+need a migration path.

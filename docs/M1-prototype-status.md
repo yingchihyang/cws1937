@@ -86,6 +86,13 @@ records include the entity, unit, validity dates, basis and either a value
 (including null for unknown) or ordered bounds. Confidence is null or a
 number in [0, 1].
 
+Export automatically includes configured daily demand, Industry production
+and edge disruption provenance. Optional caller inputs join that list in
+`(input_id, version)` order. Equal full canonical records collapse to one
+entry and conflicting records raise a validation error. See the
+[provenance and recovery contract](issue-25-cross-domain-contract.md#event-provenance-and-recovery-contract)
+for replay compatibility and trust limits.
+
 The ledger records each stream's initialization and state-changing primitives,
 including the resulting MT19937 cursor and Gaussian cache. Operations are
 ordered within each stream. Independent streams and deterministic world

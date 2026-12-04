@@ -1,4 +1,5 @@
 from dataclasses import replace
+from hashlib import sha256
 from io import StringIO
 import json
 
@@ -125,9 +126,12 @@ def test_five_tick_supply_and_movement_replay():
 
         output = StringIO()
         digest = run.write_ledger(output, run_id="synthetic-ticks", scenario_id="synthetic-chain",
-                                  scenario_inputs=[assumed_input("world"), closure])
+                                  scenario_inputs=[assumed_input("world")])
         ledger = json.loads(output.getvalue())
-        assert all(record["provenance_class"] == "assumed" for record in ledger["scenario_inputs"])
+        assert ledger["scenario_inputs"] == [
+            daily_rate("demand", "alpha"), daily_rate("demand", "bravo"),
+            production, closure, assumed_input("world"),
+        ]
         assert [event["sequence"] for event in ledger["events"]] == list(range(len(run.state.events)))
         ticks = [event["tick"] for event in ledger["events"]]
         assert ticks == sorted(ticks)
@@ -135,3 +139,91 @@ def test_five_tick_supply_and_movement_replay():
         assert replay.checkpoint() == run.checkpoint()
 
     assert resumed.checkpoint() == sim.checkpoint()
+
+
+@pytest.fixture
+def provenance_config():
+    state = State(
+        edges=(Edge("origin", "front", 1, 2),),
+        formations={"alpha": Formation("alpha", "owner", "front", 1)},
+    )
+    demand = daily_rate("demand", "alpha")
+    production = daily_rate("production", "origin")
+    closure = {
+        "source": "origin", "target": "front", "capacity": 0,
+        "provenance": assumed_input("closure"),
+    }
+    return state, demand, production, closure
+
+
+@pytest.mark.parametrize("pair", [("demand", "production"), ("demand", "closure"),
+                                  ("production", "closure")])
+def test_configured_identity_conflicts_on_construction_and_restore(provenance_config, pair):
+    state, demand, production, closure = provenance_config
+    records = {"demand": demand, "production": production, "closure": closure["provenance"]}
+    sim = Simulation(state, daily_demand=[demand], daily_supply_production=[production],
+                     edge_disruptions=[closure])
+    sim.advance()
+    checkpoint = sim.checkpoint()
+    left, right = pair
+    records[right]["input_id"] = records[left]["input_id"]
+    with pytest.raises(ValidationError, match="provenance conflicts"):
+        Simulation(state, daily_demand=[demand], daily_supply_production=[production],
+                   edge_disruptions=[closure])
+
+    checkpoint["daily_demand"]["rates"] = [demand]
+    checkpoint["daily_supply_production"]["rates"] = [production]
+    checkpoint["edge_disruptions"]["records"] = [closure]
+    with pytest.raises(ValidationError, match="provenance conflicts"):
+        Simulation.from_checkpoint(checkpoint)
+
+
+def test_provenance_merge_is_canonical(provenance_config):
+    state, demand, production, closure = provenance_config
+    another_window = closure | {"provenance": demand, "start_tick": 2}
+    windows = [closure, another_window]
+    caller_records = [assumed_input("world"), closure["provenance"], demand, production]
+    exports = []
+    for schedule, inputs in ((windows, caller_records), (windows[::-1], caller_records[::-1])):
+        sim = Simulation(state, daily_demand=[demand], daily_supply_production=[production],
+                         edge_disruptions=schedule)
+        sim.advance()
+        output = StringIO()
+        digest = sim.write_ledger(output, run_id="synthetic", scenario_id="synthetic",
+                                  scenario_inputs=[*inputs, demand])
+        exports.append((output.getvalue(), digest))
+
+        for record in caller_records:
+            with pytest.raises(ValidationError, match="provenance conflicts"):
+                sim.write_ledger(StringIO(), run_id="synthetic", scenario_id="synthetic",
+                                 scenario_inputs=[*inputs, record | {"source_id": "different"}])
+
+    assert exports[0] == exports[1]
+    ledger = json.loads(exports[0][0])
+    assert ledger["scenario_inputs"] == [closure["provenance"], demand, production,
+                                         assumed_input("world")]
+
+
+@pytest.mark.parametrize("tamper", ["missing", "source", "malformed"])
+def test_replay_rejects_rechecksummed_disruption_provenance(provenance_config, tamper):
+    state, demand, production, closure = provenance_config
+    sim = Simulation(state, daily_demand=[demand], daily_supply_production=[production],
+                     edge_disruptions=[closure])
+    initial = sim.checkpoint()
+    output = StringIO()
+    sim.write_ledger(output, run_id="synthetic", scenario_id="synthetic")
+    ledger = json.loads(output.getvalue())
+    inputs = ledger["scenario_inputs"]
+    assert inputs[0] == closure["provenance"]
+    if tamper == "missing":
+        inputs.pop(0)
+    elif tamper == "source":
+        inputs[0]["source_id"] = "different"
+    else:
+        inputs[0]["method"] = None
+    del ledger["ledger_digest"]
+    ledger["ledger_digest"] = sha256(
+        json.dumps(ledger, sort_keys=True, separators=(",", ":")).encode("ascii"),
+    ).hexdigest()
+    with pytest.raises(ValidationError, match="invalid replay"):
+        Simulation.replay_ledger(initial, ledger)

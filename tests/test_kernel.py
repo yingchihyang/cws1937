@@ -533,8 +533,7 @@ def test_historical_numerical_provenance_and_version():
     for change in ({"valid_to": "1937-02-31"}, {"valid_to": "1936-12-31"}, {"lower": 20}):
         with pytest.raises(ValidationError):
             export_ledger(sim, scenario_inputs=[{**record, **change}])
-    with pytest.raises(ValidationError, match="duplicate"):
-        export_ledger(sim, scenario_inputs=[record, record])
+    assert export_ledger(sim, scenario_inputs=[record, record]) == ledger
     del ledger["scenario_provenance_version"]
     with pytest.raises(ValidationError, match="provenance version"):
         Simulation.replay_ledger(initial, ledger)
