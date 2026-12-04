@@ -47,10 +47,15 @@ def classify_path(path):
     return "human"
 
 
+def _review_id(value):
+    # GitHub review IDs already exceed the planner's 32-bit issue and budget range.
+    return type(value) is int and 0 < value <= 2**63 - 1
+
+
 def _review(row):
     return (
         _has_fields(row, "id", "reviewer", "head_sha", "verdict", "verified")
-        and _integer(row["id"], 1) and _integer(row["reviewer"], 1)
+        and _review_id(row["id"]) and _integer(row["reviewer"], 1)
         and _sha(row["head_sha"]) and type(row["verified"]) is bool
         and row["verdict"] in ("APPROVED", "CHANGES_REQUESTED", "COMMENTED")
     )

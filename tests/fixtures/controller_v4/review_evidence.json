@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "provenance": "synthetic",
+  "target": {
+    "repository": "fixture-owner/fixture-repo",
+    "issue": 9001,
+    "pr": 9002,
+    "branch": "fixture/issue-9001",
+    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "as_of": "2026-01-01T00:00:50Z",
+  "max_age_seconds": 60,
+  "pr": {
+    "schema_version": 1,
+    "source": "pr_metadata",
+    "target": {
+      "repository": "fixture-owner/fixture-repo",
+      "issue": 9001,
+      "pr": 9002,
+      "branch": "fixture/issue-9001",
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "observed_at": "2026-01-01T00:00:45Z",
+    "author": 101,
+    "pair_since": "2026-01-01T00:00:01Z",
+    "changed_files": [
+      {
+        "kind": "modify",
+        "path": "src/fixture.py",
+        "previous_path": null
+      }
+    ],
+    "protected": true,
+    "required_checks": [
+      "Python tests"
+    ]
+  },
+  "review": {
+    "schema_version": 1,
+    "source": "independent_review",
+    "target": {
+      "repository": "fixture-owner/fixture-repo",
+      "issue": 9001,
+      "pr": 9002,
+      "branch": "fixture/issue-9001",
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "observed_at": "2026-01-01T00:00:40Z",
+    "id": 9000000001,
+    "reviewer": 102,
+    "decision": "REQUEST_CHANGES",
+    "submitted_at": "2026-01-01T00:00:30Z",
+    "changed_files": [
+      {
+        "kind": "modify",
+        "path": "src/fixture.py",
+        "previous_path": null
+      }
+    ]
+  },
+  "ci": {
+    "schema_version": 1,
+    "source": "ci_checks",
+    "target": {
+      "repository": "fixture-owner/fixture-repo",
+      "issue": 9001,
+      "pr": 9002,
+      "branch": "fixture/issue-9001",
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "observed_at": "2026-01-01T00:00:42Z",
+    "completed_at": "2026-01-01T00:00:20Z",
+    "checks": [
+      {
+        "name": "Python tests",
+        "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "success"
+      }
+    ]
+  }
+}
