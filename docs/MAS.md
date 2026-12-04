@@ -42,6 +42,43 @@ Separate nominal strength, effective strength, organization/cohesion, fatigue, e
 ### Industry
 Represent facilities and conversion lead times, machinery imports, labor, inputs, transport, relocation downtime, and product categories. Avoid interchangeable abstract 'military factory' outputs.
 
+#### Issue #23 fixed daily supply production
+
+The trusted scenario loader supplies `daily_supply_production` to
+`Simulation` as numerical scenario input records. Each record identifies
+one existing location through `entity_id`, provides a fixed nonnegative
+integer `value` in `abstract-supply-units/day`, and carries source provenance.
+There is one rate per location. Validity dates describe the source input.
+Scenario selection determines which rates apply to the run.
+
+The built-in industry producer generates a typed proposal for each configured
+location once per advanced day, in location ID order. Its identity comes from
+the kernel call path. The kernel owns location inventories and commits the
+credit and its `industry.supply_production.v1` event together. Player policy
+actions remain movement-only. The first advance generates the first credit.
+One-hop and routed supply progression, formation arrivals, and due orders
+run first. Production then credits local stock before daily formation demand
+and before scheduled counter updates. The production phase has its own daily
+cadence and shares the entire tick transaction with these phases. Dispatch
+after the advance sees the stock left by daily demand and uses normal route
+limits.
+
+For each transition, closing physical supply plus newly consumed supply must
+equal opening physical supply plus committed production. Physical supply
+includes local stock and all in-flight or staged shipments. The optional
+versioned checkpoint configuration records the rates. Replay generates
+credits from that configuration and compares the resulting events and state.
+A resumed run produces only on later advances.
+
+External producer authentication, submitted proposal IDs, stale submission
+handling, and configurable industry cadence remain open. A future industry
+interface can propose typed input debits and output credits for the same
+transaction. It must identify factory and product, raw material and labor
+or manpower requirements, conversion lead times, factory and infrastructure
+capacity, and loss or damage constraints. This slice uses fixed scenario
+rates and leaves these constraints, stock ownership by faction, and
+historical calibration for future work.
+
 ### Agent knowledge
 Different actors access different observations with noise and delays. The simulator may maintain authoritative ground truth for validation, but no decision agent reads it directly.
 
