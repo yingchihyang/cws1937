@@ -246,6 +246,61 @@ def compare_legacy_events(local, legacy=None, *, as_of=None):
     }
 
 
+_HEAD_CONFLICTS = {
+    'ambiguous_observation', 'branch_mismatch', 'head_mismatch', 'publication_pin_mismatch',
+    'provenance_mismatch', 'review_ci_failed', 'reused_head', 'stale_ci_head',
+    'stale_review_pin', 'task_mismatch', 'current_ci_failed',
+}
+
+
+def verify_legacy_head(legacy, *, task_id, branch, head_sha, provenance):
+    """Check one sanitized LF03A stream against independently supplied pins."""
+    if not _identifier(task_id) or not _identifier(branch) or not _sha(head_sha):
+        raise ValueError('invalid expected identity or pin')
+    if provenance not in ('synthetic', 'operator_observed'):
+        raise ValueError('invalid expected provenance')
+
+    reasons = set()
+    observed = {}
+    if legacy is None:
+        reasons.add('missing_observation')
+    elif not isinstance(legacy, dict) or type(legacy.get('schema_version')) is not int:
+        raise ValueError('invalid event stream version')
+    elif legacy['schema_version'] != 1:
+        reasons.add('version_mismatch')
+    else:
+        events = normalize_events(
+            legacy, timestamp=_timestamp, identifier=_identifier, sha=_sha, decisions=_DECISIONS,
+        )
+        if legacy['task_id'] != task_id:
+            reasons.add('task_mismatch')
+        if legacy['provenance'] != provenance:
+            reasons.add('provenance_mismatch')
+        if not reasons:
+            observed, diagnostics = replay(events, expected_branch=branch)
+            reasons.update(diagnostics)
+            if observed.get('state') is not None and observed.get('head_sha') is not None:
+                if observed['head_sha'] != head_sha:
+                    reasons.add('head_mismatch')
+            if observed.get('ci_status') == 'failed':
+                reasons.add('current_ci_failed')
+            elif observed.get('ci_status') != 'passed':
+                reasons.add('current_ci_unavailable')
+            if observed.get('review') != {'decision': 'APPROVE', 'head_sha': head_sha}:
+                reasons.add('approval_unavailable')
+
+    verdict = 'FAIL' if reasons & _HEAD_CONFLICTS else 'UNKNOWN' if reasons else 'PASS'
+    return {
+        'schema_version': 1,
+        'provenance': provenance,
+        'host_validation': 'not_run',
+        'expected_head_sha': head_sha,
+        'verified_head_sha': head_sha if verdict == 'PASS' else None,
+        'verdict': verdict,
+        'reasons': sorted(reasons),
+    }
+
+
 def _unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -255,10 +310,16 @@ def _unique_object(pairs):
     return result
 
 
-def _read_snapshot(path):
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+def _read_snapshot(path, *, private=False):
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if private:
+        flags |= os.O_NOFOLLOW
+    with os.fdopen(os.open(path, flags), 'rb') as stream:
+        metadata = os.fstat(stream.fileno())
+        if not stat.S_ISREG(metadata.st_mode):
             raise ValueError('expected regular input file')
+        if private and (metadata.st_mode & 0o077 or metadata.st_uid != os.geteuid()):
+            raise ValueError('expected private input file')
         data = stream.read(MAX_INPUT_BYTES + 1)
     if len(data) > MAX_INPUT_BYTES:
         raise ValueError('snapshot exceeds size limit')

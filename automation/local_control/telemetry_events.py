@@ -72,7 +72,7 @@ def normalize_events(stream, *, timestamp, identifier, sha, decisions):
     return events
 
 
-def replay(events):
+def replay(events, *, expected_branch=None):
     """Fold one task's observations, making uncertainty visible in diagnostics."""
     unique = {}
     diagnostics = set()
@@ -85,6 +85,7 @@ def replay(events):
     counts = Counter()
     state = head = pending = branch = review = ci = last_progress = None
     seen_times = set()
+    published_heads = set()
     expected = {
         'issue': (None,), 'claimed': ('QUEUED',), 'bundle': ('RUNNING', 'REVISION'),
         'pr_updated': ('RUNNING', 'REVISION'), 'review': ('REVIEW',),
@@ -97,6 +98,9 @@ def replay(events):
         if event['confidence'] != 'direct':
             diagnostics.add('provenance_deficiency')
             continue
+        if expected_branch is not None and kind in ('bundle', 'pr_updated'):
+            if event['branch'] != expected_branch:
+                diagnostics.add('branch_mismatch')
         if kind in ('review', 'ci') and event['head_sha'] != head:
             if head is None or (pending is not None and event['head_sha'] == pending[0]):
                 diagnostics.add('missing_observation')
@@ -119,12 +123,20 @@ def replay(events):
             pending = (event['head_sha'], event['branch'])
         elif kind == 'pr_updated':
             if pending != (event['head_sha'], event['branch']) or branch not in (None, event['branch']):
-                diagnostics.add('missing_observation')
+                diagnostics.add(
+                    'publication_pin_mismatch' if expected_branch is not None and pending is not None
+                    else 'missing_observation'
+                )
                 continue
             head, branch = pending
+            if expected_branch is not None and head in published_heads:
+                diagnostics.add('reused_head')
+            published_heads.add(head)
             pending = None
             state, ci = 'REVIEW', None
         elif kind == 'review':
+            if expected_branch is not None and ci != 'passed':
+                diagnostics.add('review_ci_failed' if ci == 'failed' else 'review_ci_unavailable')
             review = {'decision': event['decision'], 'head_sha': head}
             state = 'REVISION' if event['decision'] == 'REQUEST_CHANGES' else 'APPROVED'
         counts[kind] += 1
