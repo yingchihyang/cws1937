@@ -1,0 +1,21 @@
+{
+  "schema_version": "0.1",
+  "id": "multidimensional",
+  "kind": "reporting",
+  "title": "Military, political and civilian outcomes (equal visibility)",
+  "status": "draft",
+  "description": "Display separate military, government continuity, economic and humanitarian metrics without combining them into a single victory score. Reporting cannot affect state transitions.",
+  "references": [
+    "docs/HAS.md",
+    "docs/historiography-profiles.md"
+  ],
+  "settings": {
+    "groups": [
+      "military",
+      "political",
+      "economic",
+      "humanitarian"
+    ],
+    "aggregate_score": null
+  }
+}
