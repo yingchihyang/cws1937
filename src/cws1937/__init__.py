@@ -4,7 +4,7 @@ from .kernel import (
     Action, AuthorityError, Delivery, Edge, Event, Formation, InvariantError,
     MultiHopSupplyObservation, MultiHopSupplyProposal,
     Simulation, State, Stockpile, SupplyConsumptionRequest, SupplyConsumptionResult,
-    SupplyObservation, SupplyProposal, ValidationError,
+    SupplyObservation, SupplyProductionProposal, SupplyProposal, ValidationError,
 )
 
 __all__ = [
@@ -12,5 +12,5 @@ __all__ = [
     "MultiHopSupplyObservation", "MultiHopSupplyProposal",
     "InvariantError", "Simulation", "State", "Stockpile", "SupplyConsumptionRequest",
     "SupplyConsumptionResult", "SupplyObservation",
-    "SupplyProposal", "ValidationError",
+    "SupplyProductionProposal", "SupplyProposal", "ValidationError",
 ]
