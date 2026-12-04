@@ -10,10 +10,12 @@ number chosen for game balance.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-from typing import Literal
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field, replace
+from typing import Literal, TextIO
 import hashlib
 import json
+from random import Random
 
 OrderKind = Literal["move", "transfer"]
 EventKind = Literal["order_queued", "order_rejected", "order_executed", "movement_started", "movement_arrived", "delivery"]
@@ -159,11 +161,43 @@ class State:
 
 
 class Simulation:
-    def __init__(self, state: State):
+    def __init__(self, state: State, *, seed: int = 0):
         state.verify()
+        if type(seed) is not int:
+            raise ValidationError("simulation seed must be an integer")
         self.state = state
+        self._seed = seed
+        self._random_streams: dict[str, Random] = {}
         self._next_sequence = max((seq for _, seq, _ in state.pending_orders), default=-1) + 1
         self._used_capacity: dict[tuple[int, str, str], int] = {}
+
+    def random_stream(self, name: str) -> Random:
+        """Return the simulation-local generator for a stable module or policy name."""
+        if not isinstance(name, str) or not name:
+            raise ValidationError("random stream name must be a non-empty string")
+        if name not in self._random_streams:
+            stream_key = json.dumps([self._seed, name], ensure_ascii=True).encode("ascii")
+            stream_seed = int.from_bytes(hashlib.sha256(stream_key).digest(), "big")
+            self._random_streams[name] = Random(stream_seed)
+        return self._random_streams[name]
+
+    def write_ledger(self, destination: TextIO, *, run_id: str, scenario_id: str) -> None:
+        """Write the ordered event history and run metadata as versioned JSON."""
+        for label, identifier in (("run_id", run_id), ("scenario_id", scenario_id)):
+            if not isinstance(identifier, str) or not identifier.strip():
+                raise ValidationError(f"{label} must be a non-empty string")
+        payload = {
+            "schema_version": 1,
+            "run_id": run_id,
+            "scenario_id": scenario_id,
+            "seed": self._seed,
+            "rng_streams": sorted(self._random_streams),
+            "tick": self.state.tick,
+            "state_digest": self.state.digest(),
+            "events": [asdict(event) for event in self.state.events],
+        }
+        json.dump(payload, destination, sort_keys=True, indent=2)
+        destination.write("\n")
 
     def observe(self, actor: str) -> dict:
         """Least-privilege observation: only an actor's own formations.
@@ -180,6 +214,19 @@ class Simulation:
                 for k, v in sorted(self.state.formations.items()) if v.owner == actor
             },
         }
+
+    def submit_policy_order(
+        self, actor: str, decide: Callable[[dict], Action | None]
+    ) -> None:
+        """Ask a trusted policy for one order using a detached actor observation."""
+        order = decide(self.observe(actor))
+        if order is None:
+            return
+        if not isinstance(order, Action):
+            raise ValidationError("policy must return an Action or None")
+        if order.actor != actor:
+            raise AuthorityError("policy cannot issue orders as another actor")
+        self.submit(order)
 
     def submit(self, order: Action) -> None:
         # Validate against current authority as well as against authority on
