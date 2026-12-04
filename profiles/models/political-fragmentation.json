@@ -1,0 +1,28 @@
+{
+  "schema_version": "0.1",
+  "id": "political_fragmentation",
+  "kind": "model",
+  "title": "Political fragmentation sensitivity (structural placeholder)",
+  "status": "draft",
+  "description": "Explore de jure versus de facto military control; no effect sizes specified. Activation requires a versioned implementation and source-backed parameters.",
+  "references": [
+    "docs/HAS.md",
+    "docs/MAS.md",
+    "docs/historiography-profiles.md"
+  ],
+  "settings": {
+    "mechanisms": [
+      {
+        "id": "command_authority",
+        "implementation": "pending",
+        "enabled": true
+      },
+      {
+        "id": "regional_noncompliance",
+        "implementation": "pending",
+        "enabled": true
+      }
+    ],
+    "numeric_overrides": []
+  }
+}
