@@ -1,0 +1,17 @@
+{
+  "schema_version": "0.1",
+  "id": "unselected_1937",
+  "kind": "evidence",
+  "title": "1937 source-selection placeholder — not runnable",
+  "status": "draft",
+  "description": "No source bundle or historical input values have been selected or verified. Must fail a real scenario's readiness gate.",
+  "references": [
+    "docs/historical-sources.md",
+    "docs/historiography-profiles.md"
+  ],
+  "settings": {
+    "source_ids": [],
+    "estimates": [],
+    "ready_for_historical_simulation": false
+  }
+}
