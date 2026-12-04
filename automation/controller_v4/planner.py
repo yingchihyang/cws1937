@@ -4,6 +4,8 @@ from collections import deque
 from hashlib import sha256
 import re
 
+from .roadmap import approved_document
+
 
 _MAX_ROWS = 128
 _MAX_BODY_CHARS = 65_536
@@ -46,13 +48,14 @@ def _digest(value):
 def _approval(row):
     return (
         _has_fields(row, "issue", "milestone", "body_sha256", "depends_on",
-                    "priority", "max_attempts")
+                    "priority", "max_attempts", "max_revisions")
         and _integer(row["issue"], 1)
         and _milestone(row["milestone"])
         and _digest(row["body_sha256"])
         and _unique(row["depends_on"], lambda issue: _integer(issue, 1))
         and _integer(row["priority"])
         and _integer(row["max_attempts"], 1)
+        and _integer(row["max_revisions"])
     )
 
 
@@ -102,11 +105,18 @@ def _decision(action, reason, issue=None, body_sha256=None):
     }
 
 
-def plan(roadmap, snapshot):
+def plan(binding, snapshot):
     """Propose at most one issue from trusted approval and observation inputs.
 
     This decision has no side effects and does not reserve or claim work.
     """
+    roadmap = approved_document(binding)
+    if roadmap is None:
+        return _decision("BLOCKED", "roadmap_unattested")
+    return _plan(roadmap, snapshot)
+
+
+def _plan(roadmap, snapshot):
     if not _version_one(roadmap, "approved_milestones", "issues"):
         return _decision("BLOCKED", "invalid_roadmap")
     approvals = _index(roadmap["issues"], _approval)
@@ -132,11 +142,6 @@ def plan(roadmap, snapshot):
         return _decision("BLOCKED", "invalid_snapshot")
     if not snapshot["fresh"]:
         return _decision("BLOCKED", "stale_snapshot")
-    if snapshot["active_prs"]:
-        return _decision("WAIT", "active_pr")
-    for issue, row in sorted(observed.items()):
-        if row["state"] == "active":
-            return _decision("WAIT", "active_issue", issue)
     unexpected = observed.keys() - approvals.keys()
     if unexpected:
         return _decision("BLOCKED", "unapproved_issue", min(unexpected))
@@ -158,6 +163,12 @@ def plan(roadmap, snapshot):
             for dependency in approval["depends_on"]
         ):
             return _decision("BLOCKED", "inconsistent_completion", issue)
+
+    if snapshot["active_prs"]:
+        return _decision("WAIT", "active_pr")
+    for issue, row in sorted(observed.items()):
+        if row["state"] == "active":
+            return _decision("WAIT", "active_issue", issue)
 
     first_blockage = None
     for issue in sorted(approvals, key=lambda issue: (-approvals[issue]["priority"], issue)):

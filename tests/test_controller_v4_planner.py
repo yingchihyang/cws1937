@@ -2,10 +2,23 @@
 
 from copy import deepcopy
 from hashlib import sha256
+import json
 
 import pytest
 
-from automation.controller_v4.planner import plan
+from automation.controller_v4.planner import plan as trusted_plan
+from automation.controller_v4.roadmap import BoundRoadmap, RoadmapPins
+
+
+def bind(roadmap):
+    plan_bytes = b"Synthetic roadmap fixture\n"
+    plan_hash = sha256(plan_bytes).hexdigest()
+    data = json.dumps(roadmap | {"plan_sha256": plan_hash}).encode("utf-8")
+    return BoundRoadmap(plan_bytes, data, RoadmapPins(plan_hash, sha256(data).hexdigest()))
+
+
+def plan(roadmap, snapshot):
+    return trusted_plan(bind(roadmap), snapshot)
 
 
 @pytest.fixture
@@ -17,7 +30,7 @@ def inputs():
         roadmap["issues"].append({
             "issue": issue, "milestone": "fixture",
             "body_sha256": sha256(body.encode("utf-8")).hexdigest(),
-            "priority": priority, "depends_on": prerequisites, "max_attempts": 2,
+            "priority": priority, "depends_on": prerequisites, "max_attempts": 2, "max_revisions": 1,
         })
         snapshot["issues"].append({
             "issue": issue, "milestone": "fixture", "body": body,

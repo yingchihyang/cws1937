@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "provenance": "synthetic",
+  "snapshot": {
+    "schema_version": 1,
+    "fresh": true,
+    "active_prs": [
+      9039
+    ],
+    "issues": [
+      {
+        "issue": 9001,
+        "milestone": "fixture",
+        "body": "Synthetic CLI issue\n",
+        "state": "active",
+        "attempts": 1
+      }
+    ]
+  },
+  "policy_request": {
+    "schema_version": 1,
+    "operation": "merge",
+    "pr": 9039,
+    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "paths": [
+      "docs/example.md"
+    ]
+  },
+  "policy_evidence": null,
+  "observed_ledger": {
+    "schema_version": 1,
+    "version": 4,
+    "issue": 9001,
+    "pr": 9039,
+    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "author": 7,
+    "revisions": 0,
+    "last_success": null,
+    "reviews": [
+      {
+        "id": 5,
+        "reviewer": 8,
+        "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "verdict": "CHANGES_REQUESTED",
+        "verified": true
+      }
+    ]
+  },
+  "current_ledger": {
+    "schema_version": 1,
+    "version": 4,
+    "issue": 9001,
+    "pr": 9039,
+    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "author": 7,
+    "revisions": 0,
+    "last_success": null,
+    "reviews": [
+      {
+        "id": 5,
+        "reviewer": 8,
+        "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "verdict": "CHANGES_REQUESTED",
+        "verified": true
+      }
+    ]
+  }
+}
