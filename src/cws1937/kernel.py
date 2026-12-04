@@ -38,12 +38,15 @@ PROVENANCE_VERSION = 1
 POLICY_VERSION = 1
 DAILY_DEMAND_VERSION = 1
 DAILY_DEMAND_RULE = "logistics.daily_demand.v1"
+MULTI_HOP_VERSION = 1
 MAX_PROPOSAL_BYTES = 4096
 EventKind = Literal[
     "order_queued", "order_rejected", "movement_started", "movement_arrived",
     "supply_dispatched", "supply_arrived", "submodel_committed", "submodel_rejected",
     "message_dispatched", "message_delivered", "supply_consumption_resolved",
     "daily_supply_demand_resolved",
+    "multi_hop_dispatched", "multi_hop_arrived", "multi_hop_entered",
+    "multi_hop_waited", "multi_hop_delivered",
 ]
 
 
@@ -145,6 +148,48 @@ class SupplyProposal:
 
 
 @dataclass(frozen=True)
+class MultiHopSupplyObservation:
+    tick: int
+    available_stock: int
+    hops: tuple[SupplyObservation, ...]
+
+
+def _validate_route_nodes(nodes: tuple[str, ...]) -> None:
+    if (type(nodes) is not tuple or len(nodes) < 3
+            or any(type(node) is not str or not node.strip() for node in nodes)
+            or len(set(nodes)) != len(nodes)):
+        raise ValidationError("supply route requires at least three distinct node IDs")
+
+
+@dataclass(frozen=True)
+class MultiHopSupplyProposal:
+    """Request a fixed directed route from the trusted logistics planner."""
+
+    observed_tick: int
+    nodes: tuple[str, ...]
+    amount: int
+
+    def __post_init__(self) -> None:
+        _validate_route_nodes(self.nodes)
+        if type(self.observed_tick) is not int or self.observed_tick < 0:
+            raise ValidationError("invalid observed tick")
+        if type(self.amount) is not int or self.amount <= 0:
+            raise ValidationError("transfer must be a positive integer")
+
+
+@dataclass(frozen=True)
+class RoutedShipment:
+    nodes: tuple[str, ...]
+    amount: int
+    dispatch_sequence: int
+    next_node: int
+    arrival_tick: int | None
+
+    def record(self) -> dict:
+        return {**asdict(self), "nodes": list(self.nodes)}
+
+
+@dataclass(frozen=True)
 class SupplyConsumptionRequest:
     """Request supply from the current location of an owned formation."""
 
@@ -203,7 +248,7 @@ class Event:
     tick: int
     kind: EventKind
     actor_id: str | None
-    inputs: dict[str, str | int | None]
+    inputs: dict[str, str | int | list[str] | None]
     outputs: dict[str, str | int | None]
     source_or_rule_id: str
     rng_stream: str | None = None
@@ -225,6 +270,7 @@ class State:
     used_capacity: dict[tuple[str, str], int] = field(default_factory=dict)
 
     scheduler: SchedulerState | None = None
+    routed_shipments: list[RoutedShipment] = field(default_factory=list)
 
     def verify(self) -> None:
         if type(self.next_sequence) is not int or self.next_sequence < 0:
@@ -251,12 +297,35 @@ class State:
         if any(route not in routes or type(used) is not int or not 0 <= used <= routes[route]
                for route, used in self.used_capacity.items()):
             raise InvariantError("invalid daily capacity usage")
+        seen = set()
+        for shipment in self.routed_shipments:
+            _validate_route_nodes(shipment.nodes)
+            sequence = shipment.dispatch_sequence
+            if (type(shipment.amount) is not int or shipment.amount <= 0
+                    or any(shipment.amount > routes.get(route, 0)
+                           for route in zip(shipment.nodes, shipment.nodes[1:]))
+                    or type(sequence) is not int or not 0 <= sequence < len(self.events)
+                    or sequence in seen
+                    or type(shipment.next_node) is not int
+                    or not 1 <= shipment.next_node < len(shipment.nodes)):
+                raise InvariantError("invalid routed shipment")
+            dispatch = self.events[sequence]
+            if (dispatch.kind != "multi_hop_dispatched"
+                    or dispatch.inputs.get("nodes") != list(shipment.nodes)
+                    or dispatch.inputs.get("amount") != shipment.amount):
+                raise InvariantError("routed shipment does not match its dispatch")
+            arrival = shipment.arrival_tick
+            if (arrival is None and shipment.next_node == 1
+                    or arrival is not None and (type(arrival) is not int or arrival <= self.tick)):
+                raise InvariantError("invalid routed shipment arrival")
+            seen.add(sequence)
 
         if self.scheduler is not None:
             self.scheduler.verify(self.tick)
 
     def total_supply(self) -> int:
-        return sum(self.stocks.values()) + sum(d.amount for d in self.in_transit)
+        return (sum(self.stocks.values()) + sum(d.amount for d in self.in_transit)
+                + sum(shipment.amount for shipment in self.routed_shipments))
 
     def digest(self) -> str:
         """Stable hash of state and audit log for reproducibility checks."""
@@ -265,6 +334,10 @@ class State:
     def _record(self) -> dict:
         return {
             **({"scheduler": self.scheduler.record()} if self.scheduler is not None else {}),
+            **({"multi_hop_supply": {
+                "version": MULTI_HOP_VERSION,
+                "shipments": [shipment.record() for shipment in self.routed_shipments],
+            }} if self.routed_shipments else {}),
             "tick": self.tick,
             "formations": {key: asdict(value) for key, value in self.formations.items()},
             "stocks": dict(self.stocks),
@@ -470,6 +543,7 @@ class Simulation:
                 pending_orders=current.pending_orders.copy(), in_transit=current.in_transit.copy(),
                 movements=current.movements.copy(), events=current.events.copy(),
                 used_capacity=current.used_capacity.copy(),
+                routed_shipments=current.routed_shipments.copy(),
             )
             yield draft
             draft.verify()
@@ -565,6 +639,15 @@ class Simulation:
             if type(version) is not int or version not in (1, CHECKPOINT_VERSION):
                 raise ValidationError("unsupported checkpoint version")
             world = checkpoint["state"]
+            shipments = []
+            if "multi_hop_supply" in world:
+                routed = world["multi_hop_supply"]
+                if type(routed["version"]) is not int or routed["version"] != MULTI_HOP_VERSION:
+                    raise ValidationError("unsupported multi-hop supply version")
+                shipments = [
+                    RoutedShipment(**{**record, "nodes": tuple(record["nodes"])})
+                    for record in routed["shipments"]
+                ]
             rng = checkpoint["rng"]
             if rng["algorithm"] != "python-mt19937":
                 raise ValidationError("unsupported RNG algorithm")
@@ -580,6 +663,7 @@ class Simulation:
                 events=[Event(**event) for event in world["events"]],
                 next_sequence=world["next_sequence"],
                 used_capacity={(source, target): used for source, target, used in world["used_capacity"]},
+                routed_shipments=shipments,
             )
             rates = None
             if "daily_demand" in checkpoint:
@@ -702,7 +786,7 @@ class Simulation:
                 raise ValidationError("initial checkpoint history does not match ledger")
             for event in history[len(prefix):]:
                 if event.kind not in ("order_queued", "supply_dispatched",
-                                      "supply_consumption_resolved"):
+                                      "supply_consumption_resolved", "multi_hop_dispatched"):
                     continue
                 if not replay._state.tick <= event.tick <= final._state.tick:
                     raise ValidationError("invalid ledger command tick")
@@ -712,6 +796,10 @@ class Simulation:
                     replay.submit(Action(**event.inputs))
                 elif event.kind == "supply_consumption_resolved":
                     replay.consume_supply(SupplyConsumptionRequest(**event.inputs))
+                elif event.kind == "multi_hop_dispatched":
+                    replay.submit_multi_hop_supply(MultiHopSupplyProposal(
+                        **{**event.inputs, "nodes": tuple(event.inputs["nodes"])},
+                    ))
                 else:
                     replay.move_supply(**event.inputs)
             while replay._state.tick < final._state.tick:
@@ -821,6 +909,46 @@ class Simulation:
                 edge.days,
             )
 
+    def observe_supply_route(self, nodes: tuple[str, ...]) -> MultiHopSupplyObservation:
+        """Read a fixed route in one committed snapshot for trusted planning."""
+        _validate_route_nodes(nodes)
+        with self._lock:
+            hops = tuple(self.observe_supply(source, target)
+                         for source, target in zip(nodes, nodes[1:]))
+            return MultiHopSupplyObservation(self._state.tick, hops[0].available_stock, hops)
+
+    def submit_multi_hop_supply(self, proposal: MultiHopSupplyProposal) -> None:
+        """Dispatch a whole shipment, charging capacity only on the first edge."""
+        if type(proposal) is not MultiHopSupplyProposal:
+            raise ValidationError("expected a MultiHopSupplyProposal")
+        with self._transition() as state:
+            if proposal.observed_tick != state.tick:
+                raise ValidationError("supply proposal tick does not match current tick")
+            edges = tuple(self._supply_edge(state, source, target)
+                          for source, target in zip(proposal.nodes, proposal.nodes[1:]))
+            amount = proposal.amount
+            if any(type(edge.days) is not int or type(edge.daily_capacity) is not int for edge in edges):
+                raise ValidationError("multi-hop edges require integer travel days and capacity")
+            if any(amount > edge.daily_capacity for edge in edges):
+                raise ValidationError("shipment exceeds full daily capacity on its route")
+            first = edges[0]
+            if state.stocks.get(first.source, 0) < amount:
+                raise ValidationError("insufficient stock")
+            route = (first.source, first.target)
+            used = state.used_capacity.get(route, 0)
+            if used + amount > first.daily_capacity:
+                raise ValidationError("route capacity exceeded")
+            shipment = RoutedShipment(proposal.nodes, amount, len(state.events), 1, state.tick + first.days)
+            state.stocks[first.source] -= amount
+            state.used_capacity[route] = used + amount
+            state.routed_shipments.append(shipment)
+            state.events.append(Event(
+                state.tick, "multi_hop_dispatched", None,
+                {"observed_tick": proposal.observed_tick, "nodes": list(proposal.nodes), "amount": amount},
+                {"arrival_tick": shipment.arrival_tick, "dispatch_sequence": shipment.dispatch_sequence},
+                "logistics.multi_hop.dispatch.v1",
+            ))
+
     def submit_supply(self, proposal: SupplyProposal) -> None:
         """Check the observation tick, then validate live stock and route capacity.
 
@@ -909,6 +1037,7 @@ class Simulation:
             state.tick += 1
             state.used_capacity.clear()
             self._deliver_supply(state)
+            self._progress_routed_shipments(state)
             self._arrive_formations(state)
             self._execute_orders(state)
             self._resolve_daily_demand(state)
@@ -1005,6 +1134,50 @@ class Simulation:
             state.events.append(Event(state.tick, "supply_arrived", None, asdict(delivery),
                                       {"destination_stock": stock}, "logistics.arrival.v1"))
         state.in_transit = pending
+
+    def _progress_routed_shipments(self, state: State) -> None:
+        pending = []
+        for shipment in sorted(state.routed_shipments, key=lambda item: item.dispatch_sequence):
+            arrival = shipment.arrival_tick
+            if arrival is not None and arrival > state.tick:
+                pending.append(shipment)
+                continue
+            inputs = {"dispatch_sequence": shipment.dispatch_sequence, "amount": shipment.amount}
+            index = shipment.next_node
+            if arrival is not None:
+                node = shipment.nodes[index]
+                if index == len(shipment.nodes) - 1:
+                    stock = state.stocks.get(node, 0) + shipment.amount
+                    state.stocks[node] = stock
+                    state.events.append(Event(
+                        state.tick, "multi_hop_delivered", None, inputs,
+                        {"location": node, "destination_stock": stock}, "logistics.multi_hop.delivery.v1",
+                    ))
+                    continue
+                state.events.append(Event(
+                    state.tick, "multi_hop_arrived", None, inputs, {"location": node},
+                    "logistics.multi_hop.arrival.v1",
+                ))
+                index += 1
+            route = (shipment.nodes[index - 1], shipment.nodes[index])
+            edge = self._supply_edge(state, *route)
+            used = state.used_capacity.get(route, 0)
+            hop = {"source": edge.source, "destination": edge.target}
+            if used + shipment.amount > edge.daily_capacity:
+                pending.append(replace(shipment, next_node=index, arrival_tick=None))
+                state.events.append(Event(
+                    state.tick, "multi_hop_waited", None, inputs,
+                    {**hop, "remaining_capacity": edge.daily_capacity - used}, "logistics.multi_hop.wait.v1",
+                ))
+                continue
+            arrival = state.tick + edge.days
+            state.used_capacity[route] = used + shipment.amount
+            pending.append(replace(shipment, next_node=index, arrival_tick=arrival))
+            state.events.append(Event(
+                state.tick, "multi_hop_entered", None, inputs,
+                {**hop, "arrival_tick": arrival}, "logistics.multi_hop.entry.v1",
+            ))
+        state.routed_shipments = pending
 
     @staticmethod
     def _arrive_formations(state: State) -> None:
