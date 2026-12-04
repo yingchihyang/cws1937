@@ -52,7 +52,7 @@ Current shortage events have no military effectiveness or behavior effects.
 
 ## Event, provenance and recovery contract
 
-- Ledger schema v3 numbers events by committed list position, starting at
+- Ledger schemas v3 and v4 number events by committed list position, starting at
   zero. Tick values are nondecreasing in kernel-generated history. Order
   and message sequences have their own counters. The routed dispatch
   reference uses the dispatch event's list position. Versioned rule IDs
@@ -117,8 +117,22 @@ prototype coverage, and **2** means exercised for the reviewed slice.
 | External trust and military feedback | 0 | External producer authentication and military effects from supply shortages remain open. |
 | Historical evidence and calibration | 0 | No source-linked historical rates, disruptions or outcomes tested here. Calibration and held-out validation remain open. |
 
-Issue #27 retains the checkpoint and ledger schema versions. Older
-checkpoints that pass the unified identity check can be restored. Legacy v3
-ledgers can replay if their provenance list already matches the canonical
-collection. Ledgers with older ordering or missing disruption provenance
-need a migration path.
+### Ledger version compatibility
+
+New exports use v4 and include the complete, identity-sorted provenance
+list. Checkpoint and scenario provenance schema versions are unchanged.
+
+Replay accepts v3 with its original input order and digest, including exports
+that omit disruption provenance from the top-level list. V3 still requires
+unique, well-formed top-level inputs and exact copies of all configured
+demand and production rates. If a v3 input lists a configured disruption
+identity, its full record must match the checkpoint. Both versions require
+the matching initial or resume checkpoint, consistent provenance across
+domains, and exact replay of the recorded events and final state.
+
+V3 files with historical identity conflicts require explicit reconciliation
+of the conflicting source records and a separate export. Preserve the
+original ledger and digest for audit. V1 and v2 remain archival and require
+their original reader or explicit migration. Invalid checksums, malformed
+records, and replay mismatches are rejected. The test fixtures use assumed
+records with unknown confidence and verify software behavior only.

@@ -2,6 +2,7 @@ from dataclasses import replace
 from hashlib import sha256
 from io import StringIO
 import json
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +11,65 @@ from cws1937 import (
     SupplyProductionProposal, ValidationError,
 )
 from cws1937.scheduler import Cadence, CounterTransition, Submodel, SubmodelSchedule
+
+
+LEGACY_FIXTURES = Path(__file__).with_name("fixtures") / "legacy-ledger-v3"
+
+
+@pytest.mark.parametrize(("anchor", "tick", "digest"), [
+    ("initial", 0, "ff1491c430f1bacc75407c9cddf5dd1985eb8fe824bbeeab03dd278811e087e1"),
+    ("midpoint", 1, "2aa9c00ab5d5f4ae668b57bc2ac5381b7f143dd3dfcdb07b8654298cdf937d64"),
+])
+def test_replay_pre_pr_ledger_v3(anchor, tick, digest):
+    start = json.loads((LEGACY_FIXTURES / f"{anchor}-checkpoint.json").read_text())
+    ledger = json.loads((LEGACY_FIXTURES / f"{anchor}-ledger.json").read_text())
+    assert start["state"]["tick"] == tick
+    assert ledger["schema_version"] == 3
+    assert [record["input_id"] for record in ledger["scenario_inputs"]] == [
+        "synthetic-z-extra", "synthetic-a-extra", "synthetic-demand-alpha",
+        "synthetic-production-origin",
+    ]
+    replay = Simulation.replay_ledger(start, ledger, expected_ledger_digest=digest)
+    assert replay.checkpoint() == ledger["checkpoint"]
+    assert any(event.kind == "supply_produced" for event in replay.state.events)
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    ("reorder", "trusted digest"),
+    ("missing_rate", "does not match final checkpoint"),
+    ("disruption_conflict", "provenance conflicts"),
+    ("duplicate", "duplicate scenario input provenance"),
+    ("malformed", "requires non-empty strings"),
+    ("event", "does not match final checkpoint"),
+])
+def test_replay_rejects_modified_pre_pr_ledger_v3(change, message):
+    start = json.loads((LEGACY_FIXTURES / "initial-checkpoint.json").read_text())
+    ledger = json.loads((LEGACY_FIXTURES / "initial-ledger.json").read_text())
+    original_digest = ledger["ledger_digest"]
+    inputs = ledger["scenario_inputs"]
+    if change == "reorder":
+        inputs.reverse()
+    elif change == "missing_rate":
+        inputs.pop()
+    elif change == "disruption_conflict":
+        provenance = start["edge_disruptions"]["records"][0]["provenance"]
+        inputs.append(provenance | {"source_id": "different-source"})
+    elif change == "duplicate":
+        inputs.append(inputs[0])
+    elif change == "malformed":
+        inputs[0]["source_id"] = ""
+    else:
+        ledger["events"][-1]["source_or_rule_id"] = "different-rule"
+
+    with pytest.raises(ValidationError, match="ledger checksum mismatch"):
+        Simulation.replay_ledger(start, ledger)
+    del ledger["ledger_digest"]
+    ledger["ledger_digest"] = sha256(
+        json.dumps(ledger, sort_keys=True, separators=(",", ":")).encode("ascii"),
+    ).hexdigest()
+    trusted_digest = original_digest if change == "reorder" else None
+    with pytest.raises(ValidationError, match=message):
+        Simulation.replay_ledger(start, ledger, expected_ledger_digest=trusted_digest)
 
 
 def assumed_input(name):

@@ -72,7 +72,7 @@ Stream handles expose draws and read-only state inspection. The current kernel
 transitions consume no draws.
 
 `Simulation.write_ledger(file, run_id=..., scenario_id=..., scenario_inputs=...)`
-exports ledger v3. Each event contains `sequence`, `run_id`, `tick`,
+exports ledger v4. Each event contains `sequence`, `run_id`, `tick`,
 `event_type`, `actor_id`, `inputs`, `outputs`, `source_or_rule_id`, and
 `rng_stream`. Sequence is zero-based in committed event order. System events
 use a null actor and deterministic events use a null RNG stream. Rule IDs

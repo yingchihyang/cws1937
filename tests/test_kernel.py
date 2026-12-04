@@ -157,7 +157,7 @@ def test_ledger_export_preserves_event_order_and_run_metadata():
 
     assert exports[0] == exports[1]
     ledger = json.loads(exports[0])
-    assert ledger["schema_version"] == 3
+    assert ledger["schema_version"] == 4
     assert (ledger["run_id"], ledger["scenario_id"], ledger["tick"]) == ("fixture-run", "synthetic", 3)
     assert ledger["simulation_digest"] == digest
     events = ledger["events"]
