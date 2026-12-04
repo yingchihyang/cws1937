@@ -33,7 +33,8 @@ from .scheduler import (
 
 OrderKind = Literal["move"]
 CHECKPOINT_VERSION = 2
-LEDGER_VERSION = 3
+LEGACY_LEDGER_VERSION = 3
+LEDGER_VERSION = 4
 PROVENANCE_VERSION = 1
 POLICY_VERSION = 1
 DAILY_DEMAND_VERSION = 1
@@ -413,7 +414,7 @@ def _rng_state(record: list) -> tuple:
     return version, tuple(internal), cached_gaussian
 
 
-def _scenario_provenance(records: list[dict]) -> list[dict]:
+def _scenario_provenance(records: list[dict], *, unique: bool = True) -> list[dict]:
     required = {"input_id", "version", "source_id", "provenance_class", "confidence", "method"}
     numeric_fields = {"entity_id", "unit", "valid_from", "valid_to", "basis"}
     value_fields = {"value", "lower", "upper"}
@@ -443,7 +444,7 @@ def _scenario_provenance(records: list[dict]) -> list[dict]:
             if not has_text(record.get("source_locator")):
                 raise ValidationError("historical scenario input requires a source locator")
         identity = (record["input_id"], record["version"])
-        if identity in seen:
+        if unique and identity in seen:
             raise ValidationError("duplicate scenario input provenance")
         seen.add(identity)
 
@@ -467,6 +468,20 @@ def _scenario_provenance(records: list[dict]) -> list[dict]:
                     or record["lower"] > record["upper"]):
                 raise ValidationError("invalid numerical scenario input value or bounds")
     return deepcopy(records)
+
+
+def _merge_scenario_provenance(*groups: list[dict]) -> list[dict]:
+    """Merge validated records by identity using full canonical equality."""
+    by_identity = {}
+    for group in groups:
+        for record in group:
+            identity = (record["input_id"], record["version"])
+            if identity in by_identity:
+                if _canonical_json(by_identity[identity]) != _canonical_json(record):
+                    raise ValidationError(f"scenario input provenance conflicts for {identity!r}")
+            else:
+                by_identity[identity] = record
+    return [by_identity[identity] for identity in sorted(by_identity)]
 
 
 def _edge_disruption_schedule(records: list[dict], edges: tuple[Edge, ...]) -> list[dict]:
@@ -600,11 +615,6 @@ class Simulation:
         locations.update(formation.location for formation in self._state.formations.values())
         locations.update(node for edge in self._state.edges for node in (edge.source, edge.target))
         producer_locations = set()
-        other_inputs = {(rate["input_id"], rate["version"]) for rate in rates}
-        other_inputs.update(
-            (record["provenance"]["input_id"], record["provenance"]["version"])
-            for record in self._edge_disruptions
-        )
         for rate in production:
             location = rate.get("entity_id")
             amount = rate.get("value")
@@ -613,10 +623,12 @@ class Simulation:
             if (rate.get("unit") != "abstract-supply-units/day"
                     or type(amount) is not int or amount < 0):
                 raise ValidationError("supply production requires a nonnegative integer in abstract-supply-units/day")
-            if (rate["input_id"], rate["version"]) in other_inputs:
-                raise ValidationError("supply production provenance identity already used by logistics")
             producer_locations.add(location)
         self._daily_supply_production = sorted(production, key=lambda rate: rate["entity_id"])
+        self._configured_provenance = _merge_scenario_provenance(
+            self._daily_demand, self._daily_supply_production,
+            [record["provenance"] for record in self._edge_disruptions],
+        )
         for edge in self._state.edges:
             if self._remaining_supply_capacity(self._state, edge) < 0:
                 raise ValidationError("daily capacity usage exceeds disruption cap")
@@ -811,26 +823,28 @@ class Simulation:
             raise ValidationError(f"invalid checkpoint: {error}") from error
         return sim
 
-    def _ledger(self, run_id: str, scenario_id: str, scenario_inputs: list[dict]) -> dict:
+    def _ledger(self, run_id: str, scenario_id: str, scenario_inputs: list[dict], *,
+                version: int = LEDGER_VERSION) -> dict:
         for label, identifier in (("run_id", run_id), ("scenario_id", scenario_id)):
             if not isinstance(identifier, str) or not identifier.strip():
                 raise ValidationError(f"{label} must be a non-empty string")
         with self._lock:
             checkpoint = self.checkpoint()
             rng_operations = deepcopy(sorted(self._rng_operations, key=lambda entry: entry[0]))
-        inputs = _scenario_provenance(scenario_inputs)
-        by_identity = {(record["input_id"], record["version"]): record for record in inputs}
-        for section in ("daily_demand", "daily_supply_production"):
-            for rate in checkpoint.get(section, {}).get("rates", []):
-                identity = (rate["input_id"], rate["version"])
-                if identity not in by_identity:
-                    inputs.append(rate)
-                    by_identity[identity] = rate
-                elif _canonical_json(by_identity[identity]) != _canonical_json(rate):
-                    raise ValidationError(f"ledger provenance conflicts with configured {section}")
+        legacy = version == LEGACY_LEDGER_VERSION
+        supplied = _scenario_provenance(scenario_inputs, unique=legacy)
+        inputs = _merge_scenario_provenance(self._configured_provenance, supplied)
+        if legacy:
+            # V3 preserved the supplied order and filled only missing rates.
+            # Still check all configured identities, including disruptions.
+            identities = {(record["input_id"], record["version"]) for record in supplied}
+            inputs = supplied + [
+                rate for rate in self._daily_demand + self._daily_supply_production
+                if (rate["input_id"], rate["version"]) not in identities
+            ]
         state = checkpoint["state"]
         payload = {
-            "schema_version": LEDGER_VERSION,
+            "schema_version": version,
             "initial_checkpoint_digest": self._initial_checkpoint_digest,
             "run_id": run_id,
             "scenario_id": scenario_id,
@@ -885,7 +899,8 @@ class Simulation:
                       expected_ledger_digest: str | None = None) -> Simulation:
         """Verify and replay a ledger, optionally against an independently trusted digest."""
         try:
-            if ledger["schema_version"] != LEDGER_VERSION:
+            version = ledger["schema_version"]
+            if type(version) is not int or version not in (LEGACY_LEDGER_VERSION, LEDGER_VERSION):
                 raise ValidationError("unsupported ledger version")
             if (type(ledger.get("scenario_provenance_version")) is not int
                     or ledger["scenario_provenance_version"] != PROVENANCE_VERSION):
@@ -903,7 +918,7 @@ class Simulation:
             final._initial_checkpoint_digest = replay._initial_checkpoint_digest
             metadata = (ledger["run_id"], ledger["scenario_id"], ledger["scenario_inputs"])
             final._rng_operations = ledger["rng_operations"]
-            if _canonical_json(final._ledger(*metadata)) != _canonical_json(ledger):
+            if _canonical_json(final._ledger(*metadata, version=version)) != _canonical_json(ledger):
                 raise ValidationError("ledger does not match final checkpoint")
             if replay._seed != final._seed or replay._state.tick > final._state.tick:
                 raise ValidationError("initial checkpoint seed or tick does not match ledger")

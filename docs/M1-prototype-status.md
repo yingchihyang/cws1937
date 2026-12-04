@@ -72,7 +72,7 @@ Stream handles expose draws and read-only state inspection. The current kernel
 transitions consume no draws.
 
 `Simulation.write_ledger(file, run_id=..., scenario_id=..., scenario_inputs=...)`
-exports ledger v3. Each event contains `sequence`, `run_id`, `tick`,
+exports ledger v4. Each event contains `sequence`, `run_id`, `tick`,
 `event_type`, `actor_id`, `inputs`, `outputs`, `source_or_rule_id`, and
 `rng_stream`. Sequence is zero-based in committed event order. System events
 use a null actor and deterministic events use a null RNG stream. Rule IDs
@@ -85,6 +85,13 @@ Primary and scholarly-secondary records include a source locator. Numerical
 records include the entity, unit, validity dates, basis and either a value
 (including null for unknown) or ordered bounds. Confidence is null or a
 number in [0, 1].
+
+Export automatically includes configured daily demand, Industry production
+and edge disruption provenance. Optional caller inputs join that list in
+`(input_id, version)` order. Equal full canonical records collapse to one
+entry and conflicting records raise a validation error. See the
+[provenance and recovery contract](issue-25-cross-domain-contract.md#event-provenance-and-recovery-contract)
+for replay compatibility and trust limits.
 
 The ledger records each stream's initialization and state-changing primitives,
 including the resulting MT19937 cursor and Gaussian cache. Operations are

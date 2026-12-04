@@ -1,0 +1,407 @@
+{
+  "checkpoint": {
+    "daily_demand": {
+      "rates": [
+        {
+          "basis": "scenario-override",
+          "confidence": null,
+          "entity_id": "alpha",
+          "input_id": "synthetic-demand-alpha",
+          "method": "Hand-authored synthetic values for software verification.",
+          "provenance_class": "assumed",
+          "source_id": "tests/test_cross_domain_tick.py",
+          "unit": "abstract-supply-units/day",
+          "valid_from": "2000-01-01",
+          "valid_to": "2000-01-31",
+          "value": 1,
+          "version": "1"
+        }
+      ],
+      "version": 1
+    },
+    "daily_supply_production": {
+      "rates": [
+        {
+          "basis": "scenario-override",
+          "confidence": null,
+          "entity_id": "origin",
+          "input_id": "synthetic-production-origin",
+          "method": "Hand-authored synthetic values for software verification.",
+          "provenance_class": "assumed",
+          "source_id": "tests/test_cross_domain_tick.py",
+          "unit": "abstract-supply-units/day",
+          "valid_from": "2000-01-01",
+          "valid_to": "2000-01-31",
+          "value": 2,
+          "version": "1"
+        }
+      ],
+      "rule_id": "industry.supply_production.v1",
+      "version": 1
+    },
+    "edge_disruptions": {
+      "records": [
+        {
+          "capacity": 0,
+          "end_tick": 3,
+          "provenance": {
+            "confidence": null,
+            "input_id": "synthetic-closure",
+            "method": "Hand-authored synthetic values for software verification.",
+            "provenance_class": "assumed",
+            "source_id": "tests/test_cross_domain_tick.py",
+            "version": "1"
+          },
+          "source": "origin",
+          "start_tick": 2,
+          "target": "front"
+        }
+      ],
+      "rule_id": "logistics.edge_disruption.v1",
+      "version": 1
+    },
+    "rng": {
+      "algorithm": "python-mt19937",
+      "seed": 0,
+      "streams": {}
+    },
+    "schema_version": 1,
+    "state": {
+      "edges": [
+        {
+          "daily_capacity": 2,
+          "days": 1,
+          "source": "origin",
+          "target": "front"
+        }
+      ],
+      "events": [
+        {
+          "actor_id": "industry",
+          "inputs": {
+            "amount": 2,
+            "input_id": "synthetic-production-origin",
+            "input_version": "1",
+            "location": "origin",
+            "observed_tick": 0,
+            "producer": "industry",
+            "proposal_id": "builtin:1:origin",
+            "rule_id": "industry.supply_production.v1",
+            "schema_version": 1,
+            "source_id": "tests/test_cross_domain_tick.py",
+            "tick": 1
+          },
+          "kind": "supply_produced",
+          "outputs": {
+            "produced": 2
+          },
+          "rng_stream": null,
+          "source_or_rule_id": "industry.supply_production.v1",
+          "tick": 1
+        },
+        {
+          "actor_id": "owner",
+          "inputs": {
+            "amount": 1,
+            "formation_id": "alpha",
+            "input_id": "synthetic-demand-alpha",
+            "input_version": "1",
+            "source_id": "tests/test_cross_domain_tick.py"
+          },
+          "kind": "daily_supply_demand_resolved",
+          "outputs": {
+            "available_stock": 0,
+            "consumed": 0,
+            "location": "front",
+            "status": "shortage"
+          },
+          "rng_stream": null,
+          "source_or_rule_id": "logistics.daily_demand.v1",
+          "tick": 1
+        },
+        {
+          "actor_id": null,
+          "inputs": {
+            "amount": 1,
+            "destination": "front",
+            "source": "origin"
+          },
+          "kind": "supply_dispatched",
+          "outputs": {
+            "arrival_tick": 2,
+            "dispatch_sequence": 2
+          },
+          "rng_stream": null,
+          "source_or_rule_id": "logistics.dispatch.v1",
+          "tick": 1
+        },
+        {
+          "actor_id": null,
+          "inputs": {
+            "amount": 1,
+            "arrival_tick": 2,
+            "destination": "front",
+            "dispatch_sequence": 2,
+            "source": "origin"
+          },
+          "kind": "supply_arrived",
+          "outputs": {
+            "destination_stock": 1
+          },
+          "rng_stream": null,
+          "source_or_rule_id": "logistics.arrival.v1",
+          "tick": 2
+        },
+        {
+          "actor_id": "industry",
+          "inputs": {
+            "amount": 2,
+            "input_id": "synthetic-production-origin",
+            "input_version": "1",
+            "location": "origin",
+            "observed_tick": 1,
+            "producer": "industry",
+            "proposal_id": "builtin:2:origin",
+            "rule_id": "industry.supply_production.v1",
+            "schema_version": 1,
+            "source_id": "tests/test_cross_domain_tick.py",
+            "tick": 2
+          },
+          "kind": "supply_produced",
+          "outputs": {
+            "produced": 2
+          },
+          "rng_stream": null,
+          "source_or_rule_id": "industry.supply_production.v1",
+          "tick": 2
+        },
+        {
+          "actor_id": "owner",
+          "inputs": {
+            "amount": 1,
+            "formation_id": "alpha",
+            "input_id": "synthetic-demand-alpha",
+            "input_version": "1",
+            "source_id": "tests/test_cross_domain_tick.py"
+          },
+          "kind": "daily_supply_demand_resolved",
+          "outputs": {
+            "available_stock": 1,
+            "consumed": 1,
+            "location": "front",
+            "status": "consumed"
+          },
+          "rng_stream": null,
+          "source_or_rule_id": "logistics.daily_demand.v1",
+          "tick": 2
+        }
+      ],
+      "formations": {
+        "alpha": {
+          "id": "alpha",
+          "location": "front",
+          "owner": "owner",
+          "troops": 1
+        }
+      },
+      "in_transit": [],
+      "movements": [],
+      "next_sequence": 0,
+      "pending_orders": [],
+      "stocks": {
+        "front": 0,
+        "origin": 3
+      },
+      "tick": 2,
+      "used_capacity": []
+    }
+  },
+  "events": [
+    {
+      "actor_id": "industry",
+      "event_type": "supply_produced",
+      "inputs": {
+        "amount": 2,
+        "input_id": "synthetic-production-origin",
+        "input_version": "1",
+        "location": "origin",
+        "observed_tick": 0,
+        "producer": "industry",
+        "proposal_id": "builtin:1:origin",
+        "rule_id": "industry.supply_production.v1",
+        "schema_version": 1,
+        "source_id": "tests/test_cross_domain_tick.py",
+        "tick": 1
+      },
+      "outputs": {
+        "produced": 2
+      },
+      "rng_stream": null,
+      "run_id": "synthetic",
+      "sequence": 0,
+      "source_or_rule_id": "industry.supply_production.v1",
+      "tick": 1
+    },
+    {
+      "actor_id": "owner",
+      "event_type": "daily_supply_demand_resolved",
+      "inputs": {
+        "amount": 1,
+        "formation_id": "alpha",
+        "input_id": "synthetic-demand-alpha",
+        "input_version": "1",
+        "source_id": "tests/test_cross_domain_tick.py"
+      },
+      "outputs": {
+        "available_stock": 0,
+        "consumed": 0,
+        "location": "front",
+        "status": "shortage"
+      },
+      "rng_stream": null,
+      "run_id": "synthetic",
+      "sequence": 1,
+      "source_or_rule_id": "logistics.daily_demand.v1",
+      "tick": 1
+    },
+    {
+      "actor_id": null,
+      "event_type": "supply_dispatched",
+      "inputs": {
+        "amount": 1,
+        "destination": "front",
+        "source": "origin"
+      },
+      "outputs": {
+        "arrival_tick": 2,
+        "dispatch_sequence": 2
+      },
+      "rng_stream": null,
+      "run_id": "synthetic",
+      "sequence": 2,
+      "source_or_rule_id": "logistics.dispatch.v1",
+      "tick": 1
+    },
+    {
+      "actor_id": null,
+      "event_type": "supply_arrived",
+      "inputs": {
+        "amount": 1,
+        "arrival_tick": 2,
+        "destination": "front",
+        "dispatch_sequence": 2,
+        "source": "origin"
+      },
+      "outputs": {
+        "destination_stock": 1
+      },
+      "rng_stream": null,
+      "run_id": "synthetic",
+      "sequence": 3,
+      "source_or_rule_id": "logistics.arrival.v1",
+      "tick": 2
+    },
+    {
+      "actor_id": "industry",
+      "event_type": "supply_produced",
+      "inputs": {
+        "amount": 2,
+        "input_id": "synthetic-production-origin",
+        "input_version": "1",
+        "location": "origin",
+        "observed_tick": 1,
+        "producer": "industry",
+        "proposal_id": "builtin:2:origin",
+        "rule_id": "industry.supply_production.v1",
+        "schema_version": 1,
+        "source_id": "tests/test_cross_domain_tick.py",
+        "tick": 2
+      },
+      "outputs": {
+        "produced": 2
+      },
+      "rng_stream": null,
+      "run_id": "synthetic",
+      "sequence": 4,
+      "source_or_rule_id": "industry.supply_production.v1",
+      "tick": 2
+    },
+    {
+      "actor_id": "owner",
+      "event_type": "daily_supply_demand_resolved",
+      "inputs": {
+        "amount": 1,
+        "formation_id": "alpha",
+        "input_id": "synthetic-demand-alpha",
+        "input_version": "1",
+        "source_id": "tests/test_cross_domain_tick.py"
+      },
+      "outputs": {
+        "available_stock": 1,
+        "consumed": 1,
+        "location": "front",
+        "status": "consumed"
+      },
+      "rng_stream": null,
+      "run_id": "synthetic",
+      "sequence": 5,
+      "source_or_rule_id": "logistics.daily_demand.v1",
+      "tick": 2
+    }
+  ],
+  "initial_checkpoint_digest": "8a334c74700b6f5f37cbd54931d1c41c5923aa55354202157123d4a168fb5367",
+  "ledger_digest": "2aa9c00ab5d5f4ae668b57bc2ac5381b7f143dd3dfcdb07b8654298cdf937d64",
+  "rng_operations": [],
+  "run_id": "synthetic",
+  "scenario_id": "synthetic",
+  "scenario_inputs": [
+    {
+      "confidence": null,
+      "input_id": "synthetic-z-extra",
+      "method": "Hand-authored synthetic values for software verification.",
+      "provenance_class": "assumed",
+      "source_id": "tests/test_cross_domain_tick.py",
+      "version": "1"
+    },
+    {
+      "confidence": null,
+      "input_id": "synthetic-a-extra",
+      "method": "Hand-authored synthetic values for software verification.",
+      "provenance_class": "assumed",
+      "source_id": "tests/test_cross_domain_tick.py",
+      "version": "1"
+    },
+    {
+      "basis": "scenario-override",
+      "confidence": null,
+      "entity_id": "alpha",
+      "input_id": "synthetic-demand-alpha",
+      "method": "Hand-authored synthetic values for software verification.",
+      "provenance_class": "assumed",
+      "source_id": "tests/test_cross_domain_tick.py",
+      "unit": "abstract-supply-units/day",
+      "valid_from": "2000-01-01",
+      "valid_to": "2000-01-31",
+      "value": 1,
+      "version": "1"
+    },
+    {
+      "basis": "scenario-override",
+      "confidence": null,
+      "entity_id": "origin",
+      "input_id": "synthetic-production-origin",
+      "method": "Hand-authored synthetic values for software verification.",
+      "provenance_class": "assumed",
+      "source_id": "tests/test_cross_domain_tick.py",
+      "unit": "abstract-supply-units/day",
+      "valid_from": "2000-01-01",
+      "valid_to": "2000-01-31",
+      "value": 2,
+      "version": "1"
+    }
+  ],
+  "scenario_provenance_version": 1,
+  "schema_version": 3,
+  "simulation_digest": "ac8b469db2114121ec190d81adad319678407826b85137b4f560cf9ff1b0ab63",
+  "tick": 2
+}
