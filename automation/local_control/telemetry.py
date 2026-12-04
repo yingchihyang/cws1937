@@ -310,11 +310,11 @@ def _unique_object(pairs):
     return result
 
 
-def _read_snapshot(path, *, private=False):
+def _read_snapshot(path, *, private=False, dir_fd=None):
     flags = os.O_RDONLY | os.O_NONBLOCK
     if private:
         flags |= os.O_NOFOLLOW
-    with os.fdopen(os.open(path, flags), 'rb') as stream:
+    with os.fdopen(os.open(path, flags, dir_fd=dir_fd), 'rb') as stream:
         metadata = os.fstat(stream.fileno())
         if not stat.S_ISREG(metadata.st_mode):
             raise ValueError('expected regular input file')
