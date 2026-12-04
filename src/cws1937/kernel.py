@@ -10,7 +10,8 @@ number chosen for game balance.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import date
@@ -26,13 +27,21 @@ import hashlib
 import json
 from random import Random
 
+from .scheduler import (
+    CounterTransition, DelayedMessage, MessageKind, SchedulerState, Submodel, SubmodelSchedule,
+)
+
 OrderKind = Literal["move"]
-CHECKPOINT_VERSION = 1
+CHECKPOINT_VERSION = 2
 LEDGER_VERSION = 3
 PROVENANCE_VERSION = 1
 POLICY_VERSION = 1
 MAX_PROPOSAL_BYTES = 4096
-EventKind = Literal["order_queued", "order_rejected", "movement_started", "movement_arrived", "supply_dispatched", "supply_arrived"]
+EventKind = Literal[
+    "order_queued", "order_rejected", "movement_started", "movement_arrived",
+    "supply_dispatched", "supply_arrived", "submodel_committed", "submodel_rejected",
+    "message_dispatched", "message_delivered",
+]
 
 
 class ValidationError(ValueError):
@@ -154,6 +163,8 @@ class State:
     next_sequence: int = 0
     used_capacity: dict[tuple[str, str], int] = field(default_factory=dict)
 
+    scheduler: SchedulerState | None = None
+
     def verify(self) -> None:
         if type(self.next_sequence) is not int or self.next_sequence < 0:
             raise InvariantError("invalid order sequence counter")
@@ -180,6 +191,9 @@ class State:
                for route, used in self.used_capacity.items()):
             raise InvariantError("invalid daily capacity usage")
 
+        if self.scheduler is not None:
+            self.scheduler.verify(self.tick)
+
     def total_supply(self) -> int:
         return sum(self.stocks.values()) + sum(d.amount for d in self.in_transit)
 
@@ -189,6 +203,7 @@ class State:
 
     def _record(self) -> dict:
         return {
+            **({"scheduler": self.scheduler.record()} if self.scheduler is not None else {}),
             "tick": self.tick,
             "formations": {key: asdict(value) for key, value in self.formations.items()},
             "stocks": dict(self.stocks),
@@ -340,10 +355,20 @@ class RandomStream:
 
 
 class Simulation:
-    def __init__(self, state: State, *, seed: int = 0):
+    def __init__(self, state: State, *, seed: int = 0, schedule: SubmodelSchedule | None = None,
+                 transitions: Mapping[Submodel, CounterTransition] | None = None,
+                 counters: Mapping[str, int] | None = None):
         if type(seed) is not int:
             raise ValidationError("simulation seed must be an integer")
         self._state = deepcopy(state)
+        if schedule is not None:
+            if self._state.scheduler is not None:
+                raise ValidationError("state already has a scheduler configuration")
+            self._state.scheduler = SchedulerState.configure(
+                schedule, {} if transitions is None else transitions, {} if counters is None else counters,
+            )
+        elif transitions is not None or counters is not None:
+            raise ValidationError("transitions and counters require a schedule")
         # States assembled by older callers can supply pending orders without
         # supplying a sequence counter.
         self._state.next_sequence = max(
@@ -435,7 +460,7 @@ class Simulation:
                 version, words, cached = stream.generator.getstate()
                 streams[name] = [version, list(words), cached]
             return {
-                "schema_version": CHECKPOINT_VERSION,
+                "schema_version": CHECKPOINT_VERSION if self._state.scheduler is not None else 1,
                 "state": self._state._record(),
                 "rng": {
                     "algorithm": "python-mt19937",
@@ -452,13 +477,15 @@ class Simulation:
     def from_checkpoint(cls, checkpoint: dict) -> Simulation:
         """Resume from a versioned checkpoint produced by this kernel."""
         try:
-            if checkpoint["schema_version"] != CHECKPOINT_VERSION:
+            version = checkpoint["schema_version"]
+            if type(version) is not int or version not in (1, CHECKPOINT_VERSION):
                 raise ValidationError("unsupported checkpoint version")
             world = checkpoint["state"]
             rng = checkpoint["rng"]
             if rng["algorithm"] != "python-mt19937":
                 raise ValidationError("unsupported RNG algorithm")
             state = State(
+                scheduler=SchedulerState.from_record(world["scheduler"]) if version == CHECKPOINT_VERSION else None,
                 tick=world["tick"], stocks=dict(world["stocks"]),
                 formations={key: Formation(**value) for key, value in world["formations"].items()},
                 edges=tuple(Edge(**edge) for edge in world["edges"]),
@@ -588,7 +615,7 @@ class Simulation:
                     replay.move_supply(**event.inputs)
             while replay._state.tick < final._state.tick:
                 replay.advance()
-            if replay._state.digest() != final._state.digest():
+            if replay.digest() != final.digest():
                 raise ValidationError("replayed state or events do not match ledger")
         except (AttributeError, KeyError, TypeError, ValueError, InvariantError) as error:
             raise ValidationError(f"invalid replay: {error}") from error
@@ -702,13 +729,93 @@ class Simulation:
             ))
 
     def advance(self) -> None:
-        """Advance a day, resolving supply, formation arrivals, then due orders."""
+        """Advance a day and atomically commit the kernel and scheduled updates."""
         with self._transition() as state:
             state.tick += 1
             state.used_capacity.clear()
             self._deliver_supply(state)
             self._arrive_formations(state)
             self._execute_orders(state)
+            if state.scheduler is not None:
+                self._advance_submodels(state)
+
+    @staticmethod
+    def _advance_submodels(state: State) -> None:
+        scheduler = state.scheduler
+        tick = state.tick
+        due = scheduler.schedule.due(tick)
+        rules = dict(scheduler.transitions)
+        counters = dict(scheduler.counters)
+
+        # Observation. Each due module gets its configured counter and mature inbox.
+        delivered = sorted(
+            (message for message in scheduler.pending
+             if message.recipient in due and message.effective_tick <= tick),
+            key=lambda message: (message.effective_tick, message.sequence),
+        )
+        inboxes = {module: [] for module in due}
+        for message in delivered:
+            inboxes[message.recipient].append(message)
+        observations = {module: counters[rules[module].counter] for module in due}
+
+        # Proposal. A configured source contributes its latest delivered observation.
+        proposals = {}
+        for module in due:
+            rule = rules[module]
+            increments = 0
+            observed = 0
+            for message in inboxes[module]:
+                if message.kind is MessageKind.FUTURE_INCREMENT:
+                    increments += message.value
+                elif message.sender is rule.observation_source:
+                    observed = message.value
+            proposals[module] = observations[module] + rule.increment + increments + observed
+
+        # Validation. Conflicting writes are rejected as a group, regardless of order.
+        writers = Counter(rules[module].counter for module in due)
+        rejected = {}
+        for module, value in proposals.items():
+            if writers[rules[module].counter] > 1:
+                rejected[module] = "conflicting_write"
+            elif value < 0:
+                raise ValidationError(f"{module.value} proposed a negative counter")
+
+        # Commit to the tick draft. Rejections consume the inbox but send no messages.
+        consumed = {message.sequence for message in delivered}
+        pending = [message for message in scheduler.pending if message.sequence not in consumed]
+        outgoing = []
+        sequence = scheduler.next_sequence
+        for module, value in proposals.items():
+            if module in rejected:
+                continue
+            rule = rules[module]
+            counters[rule.counter] = value
+            for request in rule.outbox:
+                message = DelayedMessage(
+                    module, request.recipient, tick, tick + request.delay, sequence, request.kind,
+                    observations[module] if request.kind is MessageKind.OBSERVATION else request.increment,
+                )
+                sequence += 1
+                outgoing.append(message)
+        state.scheduler = replace(scheduler, counters=tuple(sorted(counters.items())),
+                                  pending=tuple(pending + outgoing), next_sequence=sequence)
+
+        # Event emission. The enclosing transaction publishes the draft and ledger together.
+        for message in delivered:
+            state.events.append(Event(tick, "message_delivered", message.recipient.value,
+                                      asdict(message), {}, "scheduler.delivery.v1"))
+        for module, value in proposals.items():
+            counter = rules[module].counter
+            inputs = {"counter": counter, "previous_value": observations[module]}
+            if module in rejected:
+                state.events.append(Event(tick, "submodel_rejected", module.value, inputs,
+                                          {"reason": rejected[module]}, "scheduler.conflict.v1"))
+            else:
+                state.events.append(Event(tick, "submodel_committed", module.value, inputs,
+                                          {"value": value}, "scheduler.counter.v1"))
+        for message in outgoing:
+            state.events.append(Event(tick, "message_dispatched", message.sender.value, {},
+                                      asdict(message), "scheduler.dispatch.v1"))
 
     @staticmethod
     def _deliver_supply(state: State) -> None:
