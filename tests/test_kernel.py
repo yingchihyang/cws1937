@@ -30,7 +30,13 @@ def test_delayed_order_and_visibility():
     sim.advance()
     assert sim.state.formations["central"].location == "A"
     sim.advance()
+    assert sim.state.formations["central"].location == "A"
+    assert sim.observe("nanjing")["formations"]["central"]["movement"]["arrival_tick"] == 4
+    sim.advance()
+    assert sim.state.formations["central"].location == "A"
+    sim.advance()
     assert sim.state.formations["central"].location == "B"
+    assert sim.observe("nanjing")["formations"]["central"]["movement"] is None
 
 
 def test_supply_latency_capacity_and_conservation():
@@ -69,3 +75,31 @@ def test_invalid_inputs():
         Action("nanjing", "central", "B", dispatch_delay=0)
     with pytest.raises(ValidationError):
         example().move_supply("A", "B", -1)
+
+
+def test_orders_cannot_teleport_and_in_transit_order_is_rejected():
+    sim = example()
+    sim.submit(Action("nanjing", "central", "B"))
+    sim.advance()
+    assert sim.state.formations["central"].location == "A"
+    assert len(sim.state.movements) == 1
+    with pytest.raises(ValidationError):
+        sim.submit(Action("nanjing", "central", "B"))
+    sim.advance()
+    assert sim.state.formations["central"].location == "A"
+    sim.advance()
+    assert sim.state.formations["central"].location == "B"
+    assert not sim.state.movements
+    assert [e.kind for e in sim.state.events if e.kind.startswith("movement_")] == [
+        "movement_started", "movement_arrived"
+    ]
+
+
+def test_competing_orders_do_not_move_formation_twice():
+    sim = example()
+    sim.submit(Action("nanjing", "central", "B"))
+    sim.submit(Action("nanjing", "central", "B"))
+    sim.advance()
+    assert len(sim.state.movements) == 1
+    assert any(e.kind == "order_rejected" and e.details[-1] == "already_in_transit"
+               for e in sim.state.events)
