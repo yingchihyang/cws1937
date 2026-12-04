@@ -3,6 +3,7 @@
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -75,6 +76,33 @@ class ShadowSpoolTests(unittest.TestCase):
         with patch("os.fsync", side_effect=OSError("private detail")):
             self.assert_rejected(self.args)
         self.assertFalse(self.report.exists())
+
+    def test_link_failure_and_destination_race_leave_inputs_unchanged(self):
+        names = ("first.json", "second.json")
+        original = {name: (self.directory / name).read_bytes() for name in names}
+        with patch("os.link", side_effect=OSError("private detail")):
+            self.assert_rejected(self.args)
+        self.assertFalse(self.report.exists())
+
+        link = os.link
+
+        def race(*args, **kwargs):
+            self.report.write_bytes(b"other writer")
+            link(*args, **kwargs)
+
+        with patch("os.link", side_effect=race):
+            self.assert_rejected(self.args)
+        self.assertEqual(self.report.read_bytes(), b"other writer")
+        self.assertEqual({name: (self.directory / name).read_bytes() for name in names}, original)
+
+    def test_rejects_malformed_legacy_envelopes(self):
+        for bad_export in ([], {"schema_version": 1}, {"schema_version": 2}):
+            with self.subTest(export=bad_export):
+                cycle = synthetic_cycle()
+                cycle["exports"]["controller"] = bad_export
+                self.write_cycle("first.json", cycle)
+                self.assert_rejected(self.args)
+                self.assertFalse(self.report.exists())
 
     def test_opt_in_and_synthetic_provenance(self):
         self.assert_rejected(self.args[1:])

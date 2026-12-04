@@ -11,7 +11,7 @@ import stat
 
 from automation.local_control.telemetry import _read_snapshot
 
-from .shadow_compare import compare_cycles
+from .shadow_collect import FixtureReader, collect_cycles
 
 _ROOT_UID = 0
 
@@ -79,13 +79,7 @@ def main(argv=None):
         with _private_directory(args.directory) as directory:
             cycles = [_read_snapshot(name, private=True, dir_fd=directory)
                       for name in args.cycle]
-            report = compare_cycles(cycles)
-            if any(cycle["expected"]["provenance"] != "synthetic"
-                   or cycle["review_collection"]["provenance"] != "synthetic"
-                   or any(export is not None and export["provenance"] != "synthetic"
-                          for export in cycle["exports"].values())
-                   for cycle in cycles):
-                raise ValueError("expected synthetic provenance")
+            report = collect_cycles(len(cycles), FixtureReader(tuple(cycles)))
             _write_report(directory, args.output, json.dumps(report, sort_keys=True) + "\n")
     except (OSError, ValueError, RecursionError):
         parser.exit(2, "shadow-spool: invalid input or inaccessible spool\n")
