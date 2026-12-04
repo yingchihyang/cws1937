@@ -310,10 +310,16 @@ def _unique_object(pairs):
     return result
 
 
-def _read_snapshot(path):
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+def _read_snapshot(path, *, private=False):
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if private:
+        flags |= os.O_NOFOLLOW
+    with os.fdopen(os.open(path, flags), 'rb') as stream:
+        metadata = os.fstat(stream.fileno())
+        if not stat.S_ISREG(metadata.st_mode):
             raise ValueError('expected regular input file')
+        if private and (metadata.st_mode & 0o077 or metadata.st_uid != os.geteuid()):
+            raise ValueError('expected private input file')
         data = stream.read(MAX_INPUT_BYTES + 1)
     if len(data) > MAX_INPUT_BYTES:
         raise ValueError('snapshot exceeds size limit')
