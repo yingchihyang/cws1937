@@ -316,9 +316,14 @@ class Ledger:
 
     def claim_next(self, *, operation_key, actor):
         """Claim at most one ready task, or recover the original claim on retry."""
+        return self._claim_next(operation_key=operation_key, actor=actor)
+
+    def _claim_next(self, *, operation_key, actor, _on_claim=None):
         _validate_text(operation_key, 'operation key')
         _validate_text(actor, 'actor')
         with self._connection(write=True) as db:
+            if _on_claim is None and self._leased_canary(db):
+                raise LedgerError('canary claims require a worker lease')
             prior = db.execute(
                 'SELECT task_id, version, actor, type FROM events WHERE operation_key = ?',
                 (operation_key,),
@@ -333,6 +338,8 @@ class Ledger:
             updated = _next_task(Task(**dict(row)), 'RUNNING', None)
             self._commit_transition(db, updated, operation_key, actor, 'CLAIMED',
                                     {'target': 'RUNNING'})
+            if _on_claim is not None:
+                _on_claim(db, updated)
             return {'task_id': updated.id, 'event_version': updated.version}
 
     def transition(self, task_id, target, *, expected_version, operation_key, actor,
@@ -344,7 +351,7 @@ class Ledger:
         )
 
     def _transition(self, task_id, target, *, expected_version, operation_key, actor,
-                    head_sha, request_sync, shadow_event=None):
+                    head_sha, request_sync, shadow_event=None, _guard=None):
         _validate_text(task_id, 'task ID')
         _validate_text(target, 'target state')
         _validate_text(operation_key, 'operation key')
@@ -370,6 +377,9 @@ class Ledger:
             task = self._get(db, task_id)
             if task.version != expected_version:
                 raise LedgerError('stale task version')
+            if (_guard is None and (task.status in ('RUNNING', 'REVIEW') or target == 'RUNNING')
+                    and self._leased_canary(db)):
+                raise LedgerError('canary transitions require a worker lease')
             if shadow_event is not None:
                 previous = db.execute(
                     "SELECT payload FROM events WHERE task_id = ? AND type = 'SHADOW_TRANSITIONED' "
@@ -379,6 +389,8 @@ class Ledger:
                         and payload['observed_at'] < json.loads(previous['payload'])['observed_at']):
                     raise LedgerError('out-of-order observation time')
             updated = _next_task(task, target, head_sha)
+            if _guard is not None:
+                _guard(db, task)
             if target == 'RUNNING' and self._waiting(db, task_id):
                 raise LedgerError('task has unfinished prerequisites')
             self._commit_transition(db, updated, operation_key, actor, event_type, payload)
@@ -391,6 +403,12 @@ class Ledger:
                     (operation_key, json.dumps(intent)),
                 )
             return updated.version
+
+    @staticmethod
+    def _leased_canary(db):
+        return db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'shadow_leases'"
+        ).fetchone() is not None
 
     def status(self):
         """Summarize the queue and next action from a single read snapshot."""
