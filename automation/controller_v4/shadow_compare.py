@@ -135,7 +135,7 @@ _DRIFT = {
 }
 
 
-def _evaluate_handoff(host, cycle, report):
+def _evaluate_handoff(host, cycle, report, *, revision_only):
     if type(host) is not ShadowHandoff:
         return "handoff_unattested"
     collection, target = cycle["review_collection"], cycle["review_collection"]["target"]
@@ -175,7 +175,7 @@ def _evaluate_handoff(host, cycle, report):
     }
     if final["compare_sha256"] is None:
         return final["reason"]
-    if report["legacy_head_evidence"]["verdict"] != "PASS" and final["action"] != "REVISE":
+    if revision_only and final["action"] != "REVISE":
         return "legacy_approval_unavailable"
     if report["reviewed_ci"] is None or report["current_ci"] is None:
         return "ci_identity_unattested"
@@ -219,16 +219,17 @@ def _compare_cycle(cycle, host):
         "limits", "dependencies", "planner", "final_gate", "final_review_evidence",
     )
     report.update(dict.fromkeys(audit_fields))
+    approval_only = (legacy["verdict"], legacy["reasons"]) == ("UNKNOWN", ["approval_unavailable"])
     if drift:
         reason = "cross_source_evidence_mismatch"
     elif legacy["verdict"] != "PASS" and (
-        legacy["reasons"] != ["approval_unavailable"] or type(host) is not ShadowHandoff
+        not approval_only or type(host) is not ShadowHandoff
     ):
         reason = "legacy_head_evidence_" + legacy["verdict"].lower()
     elif type(host) is not ShadowHandoff:
         reason = review["reasons"][0]
     else:
-        reason = _evaluate_handoff(host, cycle, report)
+        reason = _evaluate_handoff(host, cycle, report, revision_only=approval_only)
     report["v4_reason"] = reason
     if reason in _DRIFT:
         report["cross_source_drift"].append(_DRIFT[reason])
@@ -239,6 +240,7 @@ def _compare_cycle(cycle, host):
             report["comparison"] = "ACTION_DRIFT"
             report["cross_source_drift"].append("controller_action_mismatch")
     gaps = {key for key in audit_fields if report[key] is None}
+    gaps.update("lf03b_" + reason for reason in legacy["reasons"])
     gaps.update(report["review_evidence"]["unknown_fields"])
     if report["legacy_observation"] is None:
         gaps.add("legacy_action_unattested")

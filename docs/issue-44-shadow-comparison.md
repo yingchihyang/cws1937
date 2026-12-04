@@ -96,9 +96,12 @@ for an explicit handoff to human merge review, `WAIT` for a recorded
 deferral, or `STOP` for a recorded halt. Leave the observation null if the
 record has no unambiguous equivalent. LF03B PASS establishes pinned head
 evidence under its own rules. It supplies neither a Controller decision
-nor a formal review ID to compare against v4. An LF03B gap limited to
-unavailable approval permits evaluating a separately attested revision
-handoff. Other unresolved LF03B gaps stop the handoff.
+nor a formal review ID to compare against v4. With a matching caller-supplied
+LF03B digest, an `UNKNOWN` verdict with exactly `approval_unavailable` permits
+the `REVISE` advisory after the final gate and CI identity checks. LF03B
+`FAIL`, other `UNKNOWN` results, and cross-source identity conflicts leave
+the advisory at `STOP` and the comparison `INCONCLUSIVE`. LF03B reason codes
+are included in `data_gaps` with the `lf03b_` prefix.
 
 ## Read and retain the report
 

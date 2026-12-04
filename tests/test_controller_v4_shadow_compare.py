@@ -134,6 +134,15 @@ def attest(host):
     return replace(host, gate=gate, reviewed_ci=ci_pin(old), current_ci=ci_pin(new))
 
 
+def attest_revision(cycle, host):
+    for view in (host.reviewed, host.current):
+        view["collection"]["review"]["decision"] = "REQUEST_CHANGES"
+    digest = observation_sha256([cycle["expected"], cycle["exports"]])
+    action = host.legacy_action | {"lf03b_sha256": digest, "action": "REVISE"}
+    return attest(replace(host, lf03b_sha256=digest, legacy_action=action,
+                          legacy_action_sha256=observation_sha256(action)))
+
+
 class ShadowComparisonTests(unittest.TestCase):
     def test_normal_and_adversarial_cycles_are_deterministic_and_redacted(self):
         normal, adversarial = synthetic_cycle(), synthetic_cycle(1)
@@ -213,14 +222,14 @@ class ShadowComparisonTests(unittest.TestCase):
     def test_revision_requires_a_separate_observed_controller_decision(self):
         cycle, host = integrated_fixture()
         cycle["exports"]["reviewer"]["events"][-1]["decision"] = "REQUEST_CHANGES"
-        for view in (host.reviewed, host.current):
-            view["collection"]["review"]["decision"] = "REQUEST_CHANGES"
-        digest = observation_sha256([cycle["expected"], cycle["exports"]])
-        action = host.legacy_action | {"lf03b_sha256": digest, "action": "REVISE"}
-        host = attest(replace(host, lf03b_sha256=digest, legacy_action=action,
-                              legacy_action_sha256=observation_sha256(action)))
-        report = compare_cycles([cycle], handoffs=(host,))["cycles"][0]
+        host = attest_revision(cycle, host)
+        result = compare_cycles([cycle], handoffs=(host,))
+        self.assertEqual(result["status"], "COMPARED")
+        self.assertEqual(result["authorization"], "NONE")
+        report = result["cycles"][0]
+        self.assertEqual(report["legacy_head_evidence"]["verdict"], "UNKNOWN")
         self.assertEqual(report["legacy_head_evidence"]["reasons"], ["approval_unavailable"])
+        self.assertEqual(report["lf03b_authority"], "CALLER_ATTESTED")
         self.assertEqual(report["comparison"], "MATCH")
         self.assertEqual(report["v4_advisory_action"], "REVISE")
         self.assertEqual(report["final_gate"]["decision"], "DENY")
@@ -233,6 +242,70 @@ class ShadowComparisonTests(unittest.TestCase):
             self.assertEqual(report["comparison"], "INCONCLUSIVE")
             self.assertIsNone(report["legacy_action"])
             self.assertIn("legacy_action_unattested", report["data_gaps"])
+
+        unpinned = replace(host, lf03b_sha256="0" * 64)
+        report = compare_cycles([cycle], handoffs=(unpinned,))["cycles"][0]
+        self.assertEqual(report["v4_reason"], "lf03b_pin_mismatch")
+        self.assertEqual(report["v4_advisory_action"], "STOP")
+        self.assertEqual(report["comparison"], "INCONCLUSIVE")
+
+    def test_approval_only_gap_cannot_reach_human_merge_gate(self):
+        cycle, host = integrated_fixture()
+        cycle["exports"]["reviewer"]["events"][-1]["decision"] = "REQUEST_CHANGES"
+        digest = observation_sha256([cycle["expected"], cycle["exports"]])
+        action = host.legacy_action | {"lf03b_sha256": digest}
+        host = replace(host, lf03b_sha256=digest, legacy_action=action,
+                       legacy_action_sha256=observation_sha256(action))
+        result = compare_cycles([cycle], handoffs=(host,))
+        report = result["cycles"][0]
+        self.assertEqual(report["legacy_head_evidence"]["reasons"], ["approval_unavailable"])
+        self.assertEqual(report["legacy_action"], "HUMAN_MERGE_GATE")
+        self.assertEqual(report["final_gate"]["action"], "HUMAN_MERGE_GATE")
+        self.assertEqual(report["v4_reason"], "legacy_approval_unavailable")
+        self.assertEqual(report["v4_advisory_action"], "STOP")
+        self.assertEqual(report["comparison"], "INCONCLUSIVE")
+        self.assertEqual(result["authorization"], "NONE")
+
+    def test_revision_stops_on_lf03b_integrity_conflicts_and_unrelated_gaps(self):
+        for reason, verdict in (
+            ("identity_mismatch", "FAIL"),
+            ("source_stale", "UNKNOWN"),
+            ("source_missing", "UNKNOWN"),
+            ("branch_mismatch", "FAIL"),
+            ("stale_review_pin", "FAIL"),
+        ):
+            with self.subTest(reason=reason):
+                cycle, host = integrated_fixture()
+                records = cycle["exports"]
+                latest_review = records["reviewer"]["events"][-1]
+                latest_review["decision"] = "REQUEST_CHANGES"
+                if reason == "identity_mismatch":
+                    records["reviewer"]["task_id"] = "other-task"
+                elif reason == "source_stale":
+                    age = cycle["review_collection"]["max_age_seconds"] + 1
+                    for export in records.values():
+                        for field in ("start", "end", "observed_at"):
+                            export[field] = shift(export[field], -age)
+                        for event in export["events"]:
+                            event["observed_at"] = shift(event["observed_at"], -age)
+                elif reason == "source_missing":
+                    del records["reviewer"]
+                elif reason == "branch_mismatch":
+                    records["publisher"]["events"][0]["branch"] = "agent/other"
+                else:
+                    latest_review["head_sha"] = "f" * 40
+                host = attest_revision(cycle, host)
+                result = compare_cycles([cycle], handoffs=(host,))
+                report = result["cycles"][0]
+                self.assertEqual(report["legacy_head_evidence"]["verdict"], verdict)
+                self.assertIn(reason, report["legacy_head_evidence"]["reasons"])
+                self.assertIn("lf03b_" + reason, report["data_gaps"])
+                self.assertEqual(report["v4_reason"], "legacy_head_evidence_" + verdict.lower())
+                self.assertEqual(report["v4_advisory_action"], "STOP")
+                self.assertEqual(report["comparison"], "INCONCLUSIVE")
+                self.assertIsNone(report["final_gate"])
+                self.assertIsNone(report["legacy_action"])
+                self.assertEqual(result["authorization"], "NONE")
 
     def test_attested_series_stops_on_final_refetch_conflicts(self):
         first, first_host = integrated_fixture()
