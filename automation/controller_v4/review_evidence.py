@@ -4,12 +4,16 @@ import argparse
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import os
+from pathlib import Path
 import re
+import tempfile
 
 from automation.local_control.telemetry import _read_snapshot, _timestamp
 
 from .planner import _has_fields, _integer, _rows, _unique, _version_one
-from .policy import _check, _name, _path, _review_id, _sha, evaluate
+from .policy import _check, _name, _path, _review_id, _sha, evaluate, review_reason
+from .supervisor import _ledger, preview
 
 
 _SOURCES = {"pr": "pr_metadata", "review": "independent_review", "ci": "ci_checks"}
@@ -32,6 +36,15 @@ class TrustedCollection:
     seen_review_ids: frozenset[int]
     # Last independently recorded PR observation for this repository and PR.
     previous_pr_observed_at: str | None
+
+
+@dataclass(frozen=True)
+class TrustedSupervisorState:
+    """Pins supplied by the host from current, independently collected state."""
+
+    target_sha256: str
+    snapshot_sha256: str
+    ledger_sha256: str
 
 
 def observation_sha256(document):
@@ -117,6 +130,10 @@ def inspect_collection(document, *, trusted=None):
         "schema_version": 1,
         "provenance": document["provenance"],
         "as_of": document["as_of"],
+        "max_age_seconds": document["max_age_seconds"],
+        "issue": target["issue"],
+        "pr": target["pr"],
+        "target_sha256": observation_sha256(target),
         "head_sha": target["head_sha"],
         "base_sha": target["base_sha"],
         "collection_sha256": None,
@@ -124,12 +141,19 @@ def inspect_collection(document, *, trusted=None):
         "observation_age_seconds": dict.fromkeys(_SOURCES),
         "review_recommendation": None,
         "policy": None,
+        "collection_authority": "UNATTESTED",
         "authorization": "NONE",
         "host_validation": "not_run",
     }
 
     def result(status, reason):
-        return dict(report, status=status, reasons=[reason])
+        available = {role: digest is not None
+                     for role, digest in report["observation_sha256"].items()}
+        available.update(policy=report["policy"] is not None,
+                         recommendation=report["review_recommendation"] is not None)
+        return dict(report, status=status, reasons=[reason],
+                    known_fields=sorted(key for key, known in available.items() if known),
+                    unknown_fields=sorted(key for key, known in available.items() if not known))
 
     parsed = {}
     for role in _SOURCES:
@@ -169,7 +193,8 @@ def inspect_collection(document, *, trusted=None):
             or trusted.collection_sha256 != report["collection_sha256"]
             or not all(_integer(actor, 1)
                        for actor in (trusted.developer, trusted.publisher, trusted.reviewer))
-            or type(trusted.seen_review_ids) is not frozenset):
+            or type(trusted.seen_review_ids) is not frozenset
+            or not all(_review_id(review_id) for review_id in trusted.seen_review_ids)):
         return result("UNKNOWN", "collection_unattested")
     if trusted.reviewer != review["reviewer"] or trusted.reviewer in (
         trusted.developer, trusted.publisher
@@ -177,9 +202,14 @@ def inspect_collection(document, *, trusted=None):
         return result("BLOCKED", "reviewer_not_independent")
     if review["id"] in trusted.seen_review_ids:
         return result("BLOCKED", "review_id_replayed")
-    if (trusted.previous_pr_observed_at is not None
-            and pr_observed <= _timestamp(trusted.previous_pr_observed_at)):
-        return result("BLOCKED", "pr_observation_reordered")
+    if trusted.previous_pr_observed_at is not None:
+        try:
+            watermark = _timestamp(trusted.previous_pr_observed_at)
+        except ValueError:
+            return result("UNKNOWN", "invalid_pr_watermark")
+        if pr_observed <= watermark:
+            return result("BLOCKED", "pr_observation_reordered")
+    report["collection_authority"] = "CALLER_ATTESTED"
     if review["decision"] == "BLOCKED":
         return result("BLOCKED", "reviewer_blocked")
 
@@ -203,20 +233,139 @@ def inspect_collection(document, *, trusted=None):
                   else "changes_requested")
 
 
+def preview_review(document, binding, snapshot, observed, current, *,
+                   trusted=None, state=None):
+    """Reconcile a collection with trusted current state through the existing supervisor."""
+    report = inspect_collection(document, trusted=trusted)
+    report.update(supervisor_authority="UNATTESTED", supervisor=None, revision_key=None)
+    if report["status"] != "PASS":
+        return report
+
+    def blocked(status, reason):
+        return dict(report, status=status, reasons=[reason])
+
+    if type(state) is not TrustedSupervisorState:
+        return blocked("UNKNOWN", "supervisor_unattested")
+    if state.target_sha256 != report["target_sha256"]:
+        return blocked("BLOCKED", "current_target_mismatch")
+    if snapshot is None or not _ledger(observed) or not _ledger(current):
+        return blocked("UNKNOWN", "supervisor_state_unavailable")
+    if (state.snapshot_sha256 != observation_sha256(snapshot)
+            or state.ledger_sha256 != observation_sha256(current)):
+        return blocked("BLOCKED", "supervisor_pin_mismatch")
+    if observed != current:
+        return blocked("BLOCKED", "ledger_drift")
+    if (current["issue"], current["pr"], current["head_sha"], current["author"]) != (
+        report["issue"], report["pr"], report["head_sha"], document["pr"]["author"]
+    ):
+        return blocked("BLOCKED", "ledger_target_mismatch")
+    report["supervisor_authority"] = "CALLER_ATTESTED"
+
+    review = document["review"]
+    recommendation = report["review_recommendation"]
+    normalized = {"id": review["id"], "reviewer": review["reviewer"],
+                  "head_sha": report["head_sha"], "verified": True,
+                  "verdict": _VERDICTS[recommendation]}
+    if current["reviews"] and current["reviews"] != [normalized]:
+        reason = review_reason(current["reviews"], current["author"], report["head_sha"], None)
+        return blocked("BLOCKED", reason or "ledger_review_conflict")
+    ledger = dict(current, reviews=[normalized])
+    decision = preview(binding, snapshot, ledger, ledger)["decision"]
+    if decision["action"] == "BLOCKED":
+        return blocked("BLOCKED", decision["reason"])
+    revise = recommendation == "REQUEST_CHANGES"
+    expected = ("REVISE", "changes_requested") if revise else ("WAIT", "active_pr")
+    if (decision["action"], decision["reason"]) != expected:
+        return blocked("BLOCKED", "supervisor_action_mismatch")
+    report["supervisor"] = dict(
+        decision, action="REVISE" if revise else "HUMAN_MERGE_GATE",
+        reason="changes_requested" if revise else "human_merge_required",
+        issue=report["issue"], ledger_version=current["version"],
+    )
+    if revise:
+        # Stable across recollection of the same review. The host tracks consumed reviews.
+        report["revision_key"] = observation_sha256([
+            document["target"]["repository"], report["pr"], review["id"],
+        ])
+    return report
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
         self.exit(2, "review-evidence: invalid arguments\n")
 
 
+def _inspect_series(documents):
+    reports = [inspect_collection(document) for document in documents]
+    reference = tuple(documents[0]["target"][key] for key in _TARGET[:4])
+    reasons = {reason for report in reports if report["status"] == "BLOCKED"
+               for reason in report["reasons"]}
+    review_ids, heads = set(), set()
+    previous_cutoff = previous_pr_time = previous_head = None
+    for document in documents:
+        target = document["target"]
+        if tuple(target[key] for key in _TARGET[:4]) != reference:
+            reasons.add("series_target_mismatch")
+        cutoff = _timestamp(document["as_of"])
+        if previous_cutoff is not None and cutoff <= previous_cutoff:
+            reasons.add("series_cutoff_reordered")
+        previous_cutoff = cutoff
+        if document["pr"] is not None:
+            observed = _timestamp(document["pr"]["observed_at"])
+            if previous_pr_time is not None and observed <= previous_pr_time:
+                reasons.add("pr_observation_reordered")
+            previous_pr_time = observed
+        if document["review"] is not None:
+            review_id = document["review"]["id"]
+            if review_id in review_ids:
+                reasons.add("review_id_replayed")
+            review_ids.add(review_id)
+        head = target["head_sha"]
+        if head != previous_head and head in heads:
+            reasons.add("series_head_rollback")
+        heads.add(head)
+        previous_head = head
+    return {"schema_version": 1, "host_validation": "not_run", "authorization": "NONE",
+            "status": "BLOCKED" if reasons else "UNKNOWN",
+            "reasons": sorted(reasons) or ["series_unattested"], "cycles": reports}
+
+
+def _write_private_report(path, data):
+    # Publish a complete 0600 file atomically and refuse existing names, including symlinks.
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def main(argv=None):
     parser = _Parser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("collection", help="private version 1 sanitized collection JSON")
+    parser.add_argument("collection", nargs="+", help="one to three private version 1 collections")
+    parser.add_argument("--output", type=Path, help="create a private JSON report atomically")
     args = parser.parse_args(argv)
+    if len(args.collection) > 3:
+        parser.error("invalid collection count")
     try:
-        report = inspect_collection(_read_snapshot(args.collection, private=True))
+        documents = [_read_snapshot(path, private=True) for path in args.collection]
+        report = inspect_collection(documents[0]) if len(documents) == 1 else _inspect_series(documents)
     except (OSError, ValueError, RecursionError):
         parser.exit(2, "review-evidence: invalid or unreadable collection\n")
-    print(json.dumps(report, sort_keys=True))
+    data = json.dumps(report, sort_keys=True) + "\n"
+    if args.output is None:
+        print(data, end="")
+    else:
+        try:
+            _write_private_report(args.output, data)
+        except (OSError, ValueError):
+            parser.exit(2, "review-evidence: report output failed\n")
     return {"PASS": 0, "BLOCKED": 1, "UNKNOWN": 3}[report["status"]]
 
 
