@@ -34,4 +34,4 @@ M0: specifications and provenance → M1: deterministic engine and logistics →
 This is a historical research and education project, not a reconstruction that can identify the uniquely correct decisions of historical actors. Model outputs shall communicate uncertainty, human consequences, and limits of evidence.
 
 ## License
-No license selected yet. Do not assume open-source reuse permission until a license is added.
+CWS1937 source code and original project documentation are licensed under the [Apache License 2.0](LICENSE). Third-party historical datasets, maps, archival records, images, and other imported materials retain their own licenses or usage restrictions; their inclusion must be reviewed separately. See [Historical Sources and Provenance](docs/historical-sources.md).
