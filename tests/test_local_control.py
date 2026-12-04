@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from automation.local_control import Ledger, LedgerError, SCHEMA_VERSION
+from automation.local_control import Ledger, LedgerError, SCHEMA_VERSION, _APPLICATION_ID, _SCHEMA
 
 
 OLD = 'a' * 40
@@ -117,6 +117,186 @@ class LocalControlTests(unittest.TestCase):
             [(first.returncode, stdout, stderr), (second.returncode, second.stdout, second.stderr)],
             [(0, '{"event_version": 1}\n', ''), (1, '', 'stale task version\n')],
         )
+
+    def test_concurrent_scheduler_claim_has_one_winner_and_replays_after_restart(self):
+        command = [
+            sys.executable, '-m', 'automation.local_control', '--db', str(self.path),
+            'next', '--actor', 'fixture-actor', '--operation-key',
+        ]
+        with subprocess.Popen(command + ['first'], stdout=subprocess.PIPE, text=True) as first:
+            other = subprocess.check_output(command + ['second'], text=True, timeout=10)
+            initial, _ = first.communicate(timeout=10)
+            self.assertEqual(first.returncode, 0)
+        claim = {'task_id': 'fixture', 'event_version': 1}
+        self.assertCountEqual([json.loads(initial), json.loads(other)], [claim, None])
+        winner = 'first' if json.loads(initial) else 'second'
+        self.move('REVIEW', 1, OLD)
+        self.assertEqual(json.loads(subprocess.check_output(command + [winner], text=True)), claim)
+        with self.assertRaisesRegex(LedgerError, 'already used'):
+            self.ledger.claim_next(actor='different-actor', operation_key=winner)
+
+    def test_interrupted_claim_leaves_task_available(self):
+        script = """
+import os
+import sys
+from automation.local_control import Ledger
+
+class InterruptedLedger(Ledger):
+    @staticmethod
+    def _record(*args):
+        Ledger._record(*args)
+        os._exit(73)
+
+InterruptedLedger(sys.argv[1]).claim_next(actor='fixture', operation_key='interrupted')
+"""
+        child = subprocess.run([sys.executable, '-c', script, str(self.path)], timeout=10)
+        self.assertEqual(child.returncode, 73)
+        reopened = Ledger(self.path)
+        self.assertEqual(reopened.get('fixture').status, 'QUEUED')
+        self.assertEqual(
+            reopened.claim_next(actor='fixture', operation_key='interrupted'),
+            {'task_id': 'fixture', 'event_version': 1},
+        )
+
+    def test_cli_dependencies_summary_and_outbox(self):
+        command = [sys.executable, '-m', 'automation.local_control', '--db', str(self.path)]
+
+        def run(*args):
+            return json.loads(subprocess.check_output(command + list(args), text=True, timeout=10))
+
+        run('enqueue', 'child', 'synthetic', '--depends-on', 'fixture', '--priority', '5',
+            '--actor', 'fixture', '--operation-key', 'child')
+        self.assertEqual(run('status', '--json')['pending'], 2)
+        self.assertEqual(run('next', '--actor', 'fixture', '--operation-key', 'start')['task_id'],
+                         'fixture')
+        run('transition', 'fixture', 'REVIEW', '--expected-version', '1', '--head-sha', OLD,
+            '--request-sync', '--actor', 'fixture', '--operation-key', 'review')
+        self.assertEqual(run('outbox', '--json', '--limit', '1')[0]['payload']['head_sha'], OLD)
+
+    def test_dependency_refusals(self):
+        def enqueue(dependencies):
+            return self.ledger.enqueue('child', 'synthetic', dependencies=dependencies,
+                                       actor='fixture', operation_key='child')
+
+        with self.assertRaisesRegex(LedgerError, 'missing prerequisite'):
+            enqueue(['missing'])
+        with self.assertRaisesRegex(LedgerError, 'dependency cycle'):
+            enqueue(['child'])
+        with self.assertRaisesRegex(LedgerError, 'invalid dependencies'):
+            enqueue('["fixture"')
+        enqueue(['fixture'])
+        with self.assertRaisesRegex(LedgerError, 'unfinished prerequisites'):
+            self.ledger.transition('child', 'RUNNING', expected_version=0,
+                                   actor='fixture', operation_key='bypass')
+        with sqlite3.connect(self.path) as db:
+            db.execute("INSERT INTO dependencies VALUES ('fixture', 'child')")
+        with self.assertRaisesRegex(LedgerError, 'dependency cycle'):
+            self.ledger.claim_next(actor='fixture', operation_key='cycle')
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE dependencies SET prerequisite_id = 'missing' WHERE task_id = 'fixture'")
+        with self.assertRaisesRegex(LedgerError, 'missing prerequisite'):
+            self.ledger.status()
+        self.assertEqual(self.ledger.get('fixture').version, 0)
+
+    def test_five_task_dag_and_revision_offline(self):
+        with patch('socket.socket', side_effect=AssertionError('unexpected network')):
+            for task, prerequisites, priority in (
+                ('beta', ['fixture'], 1), ('alpha', ['fixture'], 1),
+                ('gamma', ['beta'], 2), ('final', ['alpha', 'gamma'], 3),
+            ):
+                self.ledger.enqueue(task, 'synthetic', dependencies=prerequisites,
+                                    priority=priority, actor='fixture', operation_key=f'add-{task}')
+            self.assertEqual(self.ledger.status()['pending'], 5)
+            for task in ('fixture', 'beta', 'gamma', 'alpha', 'final'):
+                self.assertEqual(self.ledger.status()['next_action'], {'action': 'claim', 'task_id': task})
+                version = self.ledger.claim_next(actor='fixture', operation_key=f'claim-{task}')
+                self.assertEqual(version, {'task_id': task, 'event_version': 1})
+                self.assertEqual(self.ledger.status()['running'], 1)
+
+                def move(target, version, head, *, sync=False):
+                    return self.ledger.transition(
+                        task, target, expected_version=version, head_sha=head, request_sync=sync,
+                        actor='fixture', operation_key=f'{task}-{version}',
+                    )
+
+                version = move('REVIEW', 1, OLD)
+                head = OLD
+                if task == 'fixture':
+                    self.assertEqual(self.ledger.status()['next_action']['reason'],
+                                     'unfinished_prerequisites')
+                    self.assertIsNone(self.ledger.claim_next(actor='fixture', operation_key='empty'))
+                    move('REVISION', version, OLD)
+                    self.assertEqual(
+                        self.ledger.claim_next(actor='fixture', operation_key='empty'),
+                        {'task_id': task, 'event_version': 4},
+                    )
+                    head = NEW
+                    version = move('REVIEW', 4, head)
+                    with self.assertRaisesRegex(LedgerError, 'stale head SHA'):
+                        move('APPROVED', version, OLD, sync=True)
+                version = move('APPROVED', version, head)
+                move('DONE', version, head, sync=True)
+                move('DONE', version, head, sync=True)
+            status = self.ledger.status()
+            self.assertEqual((status['pending'], status['running'], status['blocked']), (0, 0, 0))
+            self.assertEqual(status['by_state'], {'DONE': 5})
+            self.assertEqual(status['outbox_backlog'], 5)
+            page = self.ledger.outbox(limit=2)
+            self.assertEqual([intent['payload']['task_id'] for intent in page], ['fixture', 'beta'])
+            self.assertEqual(page[0]['payload']['head_sha'], NEW)
+            self.assertEqual(page[0]['type'], 'GITHUB_SYNC_REQUESTED')
+            self.assertEqual(len(self.ledger.outbox(after=page[-1]['id'])), 3)
+
+    def test_outbox_failure_rolls_back_transition_and_event(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute("""CREATE TRIGGER reject_intent BEFORE INSERT ON outbox
+                          BEGIN SELECT RAISE(ABORT, 'fixture failure'); END""")
+        request = dict(expected_version=0, operation_key='start', actor='fixture', request_sync=True)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'fixture failure'):
+            self.ledger.transition('fixture', 'RUNNING', **request)
+        self.assertEqual(self.ledger.get('fixture').status, 'QUEUED')
+        self.assertEqual(self.ledger.outbox(), [])
+        with sqlite3.connect(self.path) as db:
+            db.execute('DROP TRIGGER reject_intent')
+        self.assertEqual(self.ledger.transition('fixture', 'RUNNING', **request), 1)
+        self.assertEqual(Ledger(self.path).transition('fixture', 'RUNNING', **request), 1)
+        with self.assertRaisesRegex(LedgerError, 'already used'):
+            self.ledger.transition('fixture', 'RUNNING', **(request | {'request_sync': False}))
+        self.assertEqual(len(self.ledger.outbox()), 1)
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE outbox SET payload = '{'")
+        with self.assertRaisesRegex(LedgerError, 'invalid outbox payload JSON'):
+            self.ledger.outbox()
+
+    def test_migrate_v1_preserves_event_order_and_retry(self):
+        path = self.path.with_name('v1.sqlite')
+        with sqlite3.connect(path) as db:
+            db.execute('PRAGMA journal_mode = WAL')
+            db.execute(f'PRAGMA application_id = {_APPLICATION_ID}')
+            db.execute('PRAGMA user_version = 1')
+            for statement in _SCHEMA:
+                db.execute(statement)
+            for task_id in ('z-first', 'a-second'):
+                db.execute(
+                    "INSERT INTO tasks VALUES (?, 'fixture', 'QUEUED', 0, 0, 3, NULL, NULL, NULL)",
+                    (task_id,),
+                )
+                db.execute(
+                    "INSERT INTO events(task_id, version, operation_key, actor, type, payload) "
+                    "VALUES (?, 0, ?, 'fixture', 'ENQUEUED', ?)",
+                    (task_id, task_id, json.dumps({'scope': 'fixture', 'max_revisions': 3})),
+                )
+            previous = db.execute('SELECT * FROM events ORDER BY rowid').fetchall()
+        ledger = Ledger(path)
+        with self.assertRaisesRegex(LedgerError, 'unsupported ledger schema version 1'):
+            ledger.status()
+        ledger.init()
+        ledger.init()
+        self.assertEqual(ledger.enqueue('z-first', 'fixture', actor='fixture', operation_key='z-first'), 0)
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute('SELECT * FROM events ORDER BY rowid').fetchall(), previous)
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+        self.assertEqual(ledger.claim_next(actor='fixture', operation_key='claim')['task_id'], 'z-first')
 
     def test_version_wal_and_immutable_events(self):
         self.ledger.init()

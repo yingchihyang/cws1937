@@ -2,13 +2,14 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from graphlib import CycleError, TopologicalSorter
 import json
 from pathlib import Path
 import re
 import sqlite3
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _APPLICATION_ID = 0x4357534C
 _SCHEMA = (
     """CREATE TABLE tasks (
@@ -40,6 +41,26 @@ _SCHEMA = (
     """CREATE TRIGGER events_no_delete BEFORE DELETE ON events
         BEGIN SELECT RAISE(ABORT, 'events are append-only'); END""",
 )
+_V2_MIGRATION = (
+    'ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0',
+    """CREATE TABLE task_creation (
+        ordinal INTEGER PRIMARY KEY,
+        task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id)
+    )""",
+    'INSERT INTO task_creation SELECT rowid, task_id FROM events WHERE version = 0',
+    """CREATE TABLE dependencies (
+        task_id TEXT NOT NULL REFERENCES tasks(id),
+        prerequisite_id TEXT NOT NULL REFERENCES tasks(id),
+        CHECK (task_id <> prerequisite_id),
+        PRIMARY KEY (task_id, prerequisite_id)
+    )""",
+    """CREATE TABLE outbox (
+        id INTEGER PRIMARY KEY,
+        operation_key TEXT NOT NULL UNIQUE REFERENCES events(operation_key),
+        type TEXT NOT NULL CHECK (type = 'GITHUB_SYNC_REQUESTED'),
+        payload TEXT NOT NULL
+    )""",
+)
 
 
 class LedgerError(ValueError):
@@ -57,6 +78,7 @@ class Task:
     head_sha: str | None = None
     approved_sha: str | None = None
     blocked_reason: str | None = None
+    priority: int = 0
 
 
 _ALLOWED = {
@@ -153,6 +175,8 @@ class Ledger:
         application_id = db.execute('PRAGMA application_id').fetchone()[0]
         if application_id == _APPLICATION_ID and version == SCHEMA_VERSION:
             return
+        if initialize and application_id == _APPLICATION_ID and version == 1:
+            return
         if initialize and application_id == 0 and version == 0:
             if db.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone() is None:
                 return
@@ -160,10 +184,14 @@ class Ledger:
 
     def init(self):
         with self._connection(write=True, initialize=True) as db:
-            if db.execute('PRAGMA user_version').fetchone()[0] == 0:
+            version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version == 0:
                 for statement in _SCHEMA:
                     db.execute(statement)
                 db.execute(f'PRAGMA application_id = {_APPLICATION_ID}')
+            if version < SCHEMA_VERSION:
+                for statement in _V2_MIGRATION:
+                    db.execute(statement)
                 db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
 
     @staticmethod
@@ -185,27 +213,47 @@ class Ledger:
             raise LedgerError('operation key already used for a different request')
         return prior['version']
 
-    def enqueue(self, task_id, scope, *, operation_key, actor, max_revisions=3):
+    def enqueue(self, task_id, scope, *, operation_key, actor, max_revisions=3,
+                dependencies=(), priority=0):
         """Record a task and return the committed event version."""
         _validate_text(task_id, 'task ID')
         _validate_text(scope, 'scope', limit=512)
         _validate_text(operation_key, 'operation key')
         _validate_text(actor, 'actor')
         _validate_integer(max_revisions, 'revision limit')
+        _validate_integer(priority, 'priority')
+        if not isinstance(dependencies, (list, tuple)):
+            raise LedgerError('invalid dependencies')
+        for prerequisite in dependencies:
+            _validate_text(prerequisite, 'prerequisite ID')
+        if len(set(dependencies)) != len(dependencies):
+            raise LedgerError('duplicate prerequisite')
+        if task_id in dependencies:
+            raise LedgerError('dependency cycle')
+        dependencies = sorted(dependencies)
         payload = {'scope': scope, 'max_revisions': max_revisions}
+        # Preserve exact retries of v1 enqueue requests.
+        if dependencies or priority:
+            payload.update(dependencies=dependencies, priority=priority)
         with self._connection(write=True) as db:
             replay = self._replay(db, task_id, operation_key, actor, 'ENQUEUED', payload)
             if replay is not None:
                 return replay
             if db.execute('SELECT 1 FROM tasks WHERE id = ?', (task_id,)).fetchone():
                 raise LedgerError('task already exists')
-            task = Task(task_id, scope, 'QUEUED', 0, 0, max_revisions)
+            for prerequisite in dependencies:
+                if not db.execute('SELECT 1 FROM tasks WHERE id = ?', (prerequisite,)).fetchone():
+                    raise LedgerError(f'missing prerequisite: {prerequisite}')
+            task = Task(task_id, scope, 'QUEUED', 0, 0, max_revisions, priority=priority)
             db.execute(
-                "INSERT INTO tasks(id, scope, status, version, revisions, max_revisions) "
-                "VALUES (?, ?, 'QUEUED', 0, 0, ?)",
-                (task_id, scope, max_revisions),
+                "INSERT INTO tasks(id, scope, status, version, revisions, max_revisions, priority) "
+                "VALUES (?, ?, 'QUEUED', 0, 0, ?, ?)",
+                (task_id, scope, max_revisions, priority),
             )
+            db.executemany('INSERT INTO dependencies VALUES (?, ?)',
+                           ((task_id, prerequisite) for prerequisite in dependencies))
             self._record(db, task, operation_key, actor, 'ENQUEUED', payload)
+            db.execute('INSERT INTO task_creation(task_id) VALUES (?)', (task_id,))
             return task.version
 
     @staticmethod
@@ -220,16 +268,88 @@ class Ledger:
         with self._connection() as db:
             return self._get(db, task_id)
 
-    def transition(self, task_id, target, *, expected_version, operation_key, actor, head_sha=None):
+    @staticmethod
+    def _waiting(db, task_id):
+        return db.execute(
+            """SELECT d.prerequisite_id FROM dependencies d
+               LEFT JOIN tasks p ON p.id = d.prerequisite_id
+               WHERE d.task_id = ? AND (p.status IS NULL OR p.status <> 'DONE')
+               ORDER BY d.prerequisite_id""", (task_id,),
+        ).fetchall()
+
+    @staticmethod
+    def _candidate(db):
+        graph = TopologicalSorter()
+        for row in db.execute(
+            """SELECT t.id, d.prerequisite_id, p.id AS existing
+               FROM tasks t LEFT JOIN dependencies d ON d.task_id = t.id
+               LEFT JOIN tasks p ON p.id = d.prerequisite_id"""
+        ):
+            if row['prerequisite_id'] is None:
+                graph.add(row['id'])
+            elif row['existing'] is None:
+                raise LedgerError(f"missing prerequisite: {row['prerequisite_id']}")
+            else:
+                graph.add(row['id'], row['existing'])
+        try:
+            graph.prepare()
+        except CycleError as exc:
+            raise LedgerError('dependency cycle') from exc
+        return db.execute(
+            """SELECT t.* FROM tasks t JOIN task_creation c ON c.task_id = t.id
+               WHERE t.status IN ('QUEUED', 'REVISION') AND NOT EXISTS (
+                   SELECT 1 FROM dependencies d LEFT JOIN tasks p ON p.id = d.prerequisite_id
+                   WHERE d.task_id = t.id AND (p.status IS NULL OR p.status <> 'DONE')
+               )
+               ORDER BY t.priority DESC, c.ordinal LIMIT 1"""
+        ).fetchone()
+
+    @classmethod
+    def _commit_transition(cls, db, updated, operation_key, actor, event_type, payload):
+        db.execute(
+            'UPDATE tasks SET status = ?, version = ?, revisions = ?, head_sha = ?, '
+            'approved_sha = ?, blocked_reason = ? WHERE id = ?',
+            (updated.status, updated.version, updated.revisions, updated.head_sha,
+             updated.approved_sha, updated.blocked_reason, updated.id),
+        )
+        cls._record(db, updated, operation_key, actor, event_type, payload)
+
+    def claim_next(self, *, operation_key, actor):
+        """Claim at most one ready task, or recover the original claim on retry."""
+        _validate_text(operation_key, 'operation key')
+        _validate_text(actor, 'actor')
+        with self._connection(write=True) as db:
+            prior = db.execute(
+                'SELECT task_id, version, actor, type FROM events WHERE operation_key = ?',
+                (operation_key,),
+            ).fetchone()
+            if prior is not None:
+                if prior['actor'] != actor or prior['type'] != 'CLAIMED':
+                    raise LedgerError('operation key already used for a different request')
+                return {'task_id': prior['task_id'], 'event_version': prior['version']}
+            row = self._candidate(db)
+            if row is None:
+                return None
+            updated = _next_task(Task(**dict(row)), 'RUNNING', None)
+            self._commit_transition(db, updated, operation_key, actor, 'CLAIMED',
+                                    {'target': 'RUNNING'})
+            return {'task_id': updated.id, 'event_version': updated.version}
+
+    def transition(self, task_id, target, *, expected_version, operation_key, actor,
+                   head_sha=None, request_sync=False):
         """Apply one transition or recover its original version on an exact retry."""
         _validate_text(task_id, 'task ID')
         _validate_text(target, 'target state')
         _validate_text(operation_key, 'operation key')
         _validate_text(actor, 'actor')
         _validate_integer(expected_version, 'expected version')
+        if type(request_sync) is not bool:
+            raise LedgerError('invalid sync request')
         if head_sha is not None and (not isinstance(head_sha, str) or not _SHA.fullmatch(head_sha)):
             raise LedgerError('invalid head SHA')
         payload = {'target': target, 'expected_version': expected_version, 'head_sha': head_sha}
+        if request_sync:
+            payload['request_sync'] = True
         with self._connection(write=True) as db:
             replay = self._replay(db, task_id, operation_key, actor, 'TRANSITIONED', payload)
             if replay is not None:
@@ -238,11 +358,48 @@ class Ledger:
             if task.version != expected_version:
                 raise LedgerError('stale task version')
             updated = _next_task(task, target, head_sha)
-            db.execute(
-                'UPDATE tasks SET status = ?, version = ?, revisions = ?, head_sha = ?, '
-                'approved_sha = ?, blocked_reason = ? WHERE id = ?',
-                (updated.status, updated.version, updated.revisions, updated.head_sha,
-                 updated.approved_sha, updated.blocked_reason, task_id),
-            )
-            self._record(db, updated, operation_key, actor, 'TRANSITIONED', payload)
+            if target == 'RUNNING' and self._waiting(db, task_id):
+                raise LedgerError('task has unfinished prerequisites')
+            self._commit_transition(db, updated, operation_key, actor, 'TRANSITIONED', payload)
+            if request_sync:
+                intent = {'task_id': task_id, 'event_version': updated.version,
+                          'status': updated.status, 'head_sha': updated.head_sha}
+                db.execute(
+                    "INSERT INTO outbox(operation_key, type, payload) "
+                    "VALUES (?, 'GITHUB_SYNC_REQUESTED', ?)",
+                    (operation_key, json.dumps(intent)),
+                )
             return updated.version
+
+    def status(self):
+        """Summarize the queue and next action from a single read snapshot."""
+        with self._connection() as db:
+            counts = dict(db.execute('SELECT status, count(*) FROM tasks GROUP BY status'))
+            candidate = self._candidate(db)
+            pending = sum(counts.get(state, 0) for state in ('QUEUED', 'REVISION'))
+            if candidate is not None:
+                next_action = {'action': 'claim', 'task_id': candidate['id']}
+            elif pending:
+                next_action = {'action': 'wait', 'reason': 'unfinished_prerequisites'}
+            else:
+                next_action = {'action': 'wait', 'reason': 'no_queued_or_revision_tasks'}
+            return {
+                'pending': pending, 'running': counts.get('RUNNING', 0),
+                'blocked': counts.get('BLOCKED', 0), 'by_state': counts,
+                'outbox_backlog': db.execute('SELECT count(*) FROM outbox').fetchone()[0],
+                'next_action': next_action,
+            }
+
+    def outbox(self, *, after=0, limit=100):
+        """Read a bounded page of staged intents in insertion order."""
+        _validate_integer(after, 'outbox cursor')
+        _validate_integer(limit, 'outbox limit')
+        if not 1 <= limit <= 100:
+            raise LedgerError('outbox limit must be between 1 and 100')
+        with self._connection() as db:
+            rows = db.execute('SELECT * FROM outbox WHERE id > ? ORDER BY id LIMIT ?',
+                              (after, limit))
+            try:
+                return [dict(row) | {'payload': json.loads(row['payload'])} for row in rows]
+            except json.JSONDecodeError as exc:
+                raise LedgerError('invalid outbox payload JSON') from exc
