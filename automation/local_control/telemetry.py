@@ -246,6 +246,61 @@ def compare_legacy_events(local, legacy=None, *, as_of=None):
     }
 
 
+_HEAD_CONFLICTS = {
+    'ambiguous_observation', 'branch_mismatch', 'head_mismatch', 'publication_pin_mismatch',
+    'provenance_mismatch', 'review_ci_failed', 'reused_head', 'stale_ci_head',
+    'stale_review_pin', 'task_mismatch', 'current_ci_failed',
+}
+
+
+def verify_legacy_head(legacy, *, task_id, branch, head_sha, provenance):
+    """Check one sanitized LF03A stream against independently supplied pins."""
+    if not _identifier(task_id) or not _identifier(branch) or not _sha(head_sha):
+        raise ValueError('invalid expected identity or pin')
+    if provenance not in ('synthetic', 'operator_observed'):
+        raise ValueError('invalid expected provenance')
+
+    reasons = set()
+    observed = {}
+    if legacy is None:
+        reasons.add('missing_observation')
+    elif not isinstance(legacy, dict) or type(legacy.get('schema_version')) is not int:
+        raise ValueError('invalid event stream version')
+    elif legacy['schema_version'] != 1:
+        reasons.add('version_mismatch')
+    else:
+        events = normalize_events(
+            legacy, timestamp=_timestamp, identifier=_identifier, sha=_sha, decisions=_DECISIONS,
+        )
+        if legacy['task_id'] != task_id:
+            reasons.add('task_mismatch')
+        if legacy['provenance'] != provenance:
+            reasons.add('provenance_mismatch')
+        if not reasons:
+            observed, diagnostics = replay(events, expected_branch=branch)
+            reasons.update(diagnostics)
+            if observed.get('state') is not None and observed.get('head_sha') is not None:
+                if observed['head_sha'] != head_sha:
+                    reasons.add('head_mismatch')
+            if observed.get('ci_status') == 'failed':
+                reasons.add('current_ci_failed')
+            elif observed.get('ci_status') != 'passed':
+                reasons.add('current_ci_unavailable')
+            if observed.get('review') != {'decision': 'APPROVE', 'head_sha': head_sha}:
+                reasons.add('approval_unavailable')
+
+    verdict = 'FAIL' if reasons & _HEAD_CONFLICTS else 'UNKNOWN' if reasons else 'PASS'
+    return {
+        'schema_version': 1,
+        'provenance': provenance,
+        'host_validation': 'not_run',
+        'expected_head_sha': head_sha,
+        'verified_head_sha': head_sha if verdict == 'PASS' else None,
+        'verdict': verdict,
+        'reasons': sorted(reasons),
+    }
+
+
 def _unique_object(pairs):
     result = {}
     for key, value in pairs:
