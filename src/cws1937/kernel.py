@@ -40,6 +40,7 @@ DAILY_DEMAND_VERSION = 1
 DAILY_DEMAND_RULE = "logistics.daily_demand.v1"
 SUPPLY_PRODUCTION_VERSION = 1
 SUPPLY_PRODUCTION_RULE = "industry.supply_production.v1"
+BUILTIN_PRODUCTION_PREFIX = "builtin:"
 MULTI_HOP_VERSION = 1
 EDGE_DISRUPTION_VERSION = 1
 EDGE_DISRUPTION_RULE = "logistics.edge_disruption.v1"
@@ -248,15 +249,35 @@ class Movement:
 
 
 @dataclass(frozen=True)
-class _SupplyProductionProposal:
-    """A same-tick proposal generated only by the built-in industry producer."""
+class SupplyProductionProposal:
+    """Industry's proposed credit for the next daily production phase."""
 
+    proposal_id: str
+    observed_tick: int
     tick: int
+    producer: str
     location: str
     amount: int
     input_id: str
     input_version: str
     source_id: str
+    rule_id: str = SUPPLY_PRODUCTION_RULE
+    schema_version: int = SUPPLY_PRODUCTION_VERSION
+
+    def __post_init__(self) -> None:
+        if any(type(value) is not str or not value.strip() for value in (
+            self.proposal_id, self.producer, self.location, self.input_id,
+            self.input_version, self.source_id, self.rule_id,
+        )):
+            raise ValidationError("production proposal requires nonempty text fields")
+        if (type(self.observed_tick) is not int or self.observed_tick < 0
+                or type(self.tick) is not int or self.tick != self.observed_tick + 1):
+            raise ValidationError("invalid production proposal ticks")
+        if type(self.amount) is not int or self.amount < 0:
+            raise ValidationError("production amount must be a nonnegative integer")
+        if (type(self.schema_version) is not int or self.schema_version != SUPPLY_PRODUCTION_VERSION
+                or self.rule_id != SUPPLY_PRODUCTION_RULE):
+            raise ValidationError("unsupported production proposal rule or version")
 
 
 @dataclass(frozen=True)
@@ -893,14 +914,29 @@ class Simulation:
             prefix = replay._state.events
             if history[:len(prefix)] != prefix:
                 raise ValidationError("initial checkpoint history does not match ledger")
-            for event in history[len(prefix):]:
+            suffix = history[len(prefix):]
+            production = {}
+            for event in suffix:
+                if event.kind == "supply_produced" and not event.inputs.get(
+                    "proposal_id", BUILTIN_PRODUCTION_PREFIX
+                ).startswith(BUILTIN_PRODUCTION_PREFIX):
+                    production.setdefault(event.tick, []).append(SupplyProductionProposal(**event.inputs))
+
+            def advance_replay():
+                proposals = production.pop(replay._state.tick + 1, [])
+                if proposals:
+                    replay.advance_with_supply_production(Submodel.INDUSTRY, tuple(proposals))
+                else:
+                    replay.advance()
+
+            for event in suffix:
                 if event.kind not in ("order_queued", "supply_dispatched",
                                       "supply_consumption_resolved", "multi_hop_dispatched"):
                     continue
                 if not replay._state.tick <= event.tick <= final._state.tick:
                     raise ValidationError("invalid ledger command tick")
                 while replay._state.tick < event.tick:
-                    replay.advance()
+                    advance_replay()
                 if event.kind == "order_queued":
                     replay.submit(Action(**event.inputs))
                 elif event.kind == "supply_consumption_resolved":
@@ -912,7 +948,7 @@ class Simulation:
                 else:
                     replay.move_supply(**event.inputs)
             while replay._state.tick < final._state.tick:
-                replay.advance()
+                advance_replay()
             if replay.digest() != final.digest():
                 raise ValidationError("replayed state or events do not match ledger")
         except (AttributeError, KeyError, TypeError, ValueError, InvariantError) as error:
@@ -1134,12 +1170,46 @@ class Simulation:
         state.stocks[location] -= amount
         return SupplyConsumptionResult("consumed", location, available, amount)
 
-    def _resolve_supply_production(self, state: State) -> None:
+    def _resolve_supply_production(
+        self, state: State, proposals: tuple[SupplyProductionProposal, ...],
+    ) -> None:
+        rates = {rate["entity_id"]: rate for rate in self._daily_supply_production}
+        if not rates and not proposals:
+            return
+        used_ids = {event.inputs.get("proposal_id") for event in state.events
+                    if event.kind == "supply_produced"}
+        by_location = {}
+        for proposal in proposals:
+            if type(proposal) is not SupplyProductionProposal:
+                raise ValidationError("expected a typed supply production proposal")
+            if proposal.proposal_id.startswith(BUILTIN_PRODUCTION_PREFIX):
+                raise ValidationError("reserved production proposal ID")
+            if proposal.location in by_location:
+                raise ValidationError("duplicate production location for tick")
+            by_location[proposal.location] = proposal
         for rate in self._daily_supply_production:
-            proposal = _SupplyProductionProposal(
-                state.tick, rate["entity_id"], rate["value"],
-                rate["input_id"], rate["version"], rate["source_id"],
-            )
+            location = rate["entity_id"]
+            if location not in by_location:
+                by_location[location] = SupplyProductionProposal(
+                    f"{BUILTIN_PRODUCTION_PREFIX}{state.tick}:{location}", state.tick - 1,
+                    state.tick, Submodel.INDUSTRY.value, location, rate["value"],
+                    rate["input_id"], rate["version"], rate["source_id"],
+                )
+        for location, proposal in sorted(by_location.items()):
+            if proposal.producer != Submodel.INDUSTRY.value:
+                raise AuthorityError("production proposal producer does not match industry")
+            if proposal.observed_tick != state.tick - 1 or proposal.tick != state.tick:
+                raise ValidationError("stale or future production proposal")
+            if proposal.proposal_id in used_ids:
+                raise ValidationError("duplicate production proposal ID")
+            rate = rates.get(location)
+            if rate is None or (
+                proposal.input_id, proposal.input_version, proposal.source_id
+            ) != (rate["input_id"], rate["version"], rate["source_id"]):
+                raise ValidationError("production proposal does not match configured provenance")
+            if proposal.amount > rate["value"]:
+                raise ValidationError("production amount exceeds configured daily rate")
+            used_ids.add(proposal.proposal_id)
             if proposal.amount:
                 state.stocks[proposal.location] = state.stocks.get(proposal.location, 0) + proposal.amount
             state.events.append(Event(
@@ -1165,6 +1235,19 @@ class Simulation:
 
     def advance(self) -> None:
         """Advance a day and atomically commit the kernel and scheduled updates."""
+        self._advance(())
+
+    def advance_with_supply_production(
+        self, producer: Submodel, proposals: tuple[SupplyProductionProposal, ...],
+    ) -> None:
+        """Advance with an industry batch. The trusted host supplies the producer."""
+        if producer is not Submodel.INDUSTRY:
+            raise AuthorityError("only the trusted industry submodel may submit production")
+        if type(proposals) is not tuple:
+            raise ValidationError("production batch must be a tuple")
+        self._advance(proposals)
+
+    def _advance(self, proposals: tuple[SupplyProductionProposal, ...]) -> None:
         with self._transition() as state:
             state.tick += 1
             state.used_capacity.clear()
@@ -1172,7 +1255,7 @@ class Simulation:
             self._progress_routed_shipments(state)
             self._arrive_formations(state)
             self._execute_orders(state)
-            self._resolve_supply_production(state)
+            self._resolve_supply_production(state, proposals)
             self._resolve_daily_demand(state)
             if state.scheduler is not None:
                 self._advance_submodels(state)

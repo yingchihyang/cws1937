@@ -1,11 +1,15 @@
 from copy import deepcopy
+from dataclasses import asdict, replace
 from hashlib import sha256
 from io import StringIO
 import json
 
 import pytest
 
-from cws1937 import Edge, Formation, MultiHopSupplyProposal, Simulation, State, ValidationError
+from cws1937 import (
+    AuthorityError, Edge, Formation, MultiHopSupplyProposal, Simulation, State,
+    SupplyProductionProposal, ValidationError,
+)
 from cws1937.scheduler import Cadence, CounterTransition, Submodel, SubmodelSchedule
 
 
@@ -34,6 +38,14 @@ def world():
             name: Formation(name, "owner", "depot", 1) for name in ("zulu", "alpha")
         },
         edges=(Edge("origin", "depot", 1, 2), Edge("depot", "end", 1, 2)),
+    )
+
+
+def proposal(tick=1, location="depot", proposal_id="synthetic-credit"):
+    source = rate(location)
+    return SupplyProductionProposal(
+        proposal_id, tick - 1, tick, "industry", location, 3,
+        source["input_id"], source["version"], source["source_id"],
     )
 
 
@@ -102,8 +114,46 @@ def test_scheduler_failure_rolls_back_production_arrival_and_demand():
     start = sim.checkpoint()
     for _ in range(2):
         with pytest.raises(ValidationError, match="industry proposed a negative counter"):
-            sim.advance()
+            sim.advance_with_supply_production(Submodel.INDUSTRY, (proposal(),))
         assert sim.checkpoint() == start
+
+
+@pytest.mark.parametrize(("producer", "proposals", "error", "match"), [
+    ("industry", (proposal(),), AuthorityError, "trusted industry"),
+    (Submodel.INDUSTRY, (replace(proposal(), producer="logistics"),), AuthorityError, "producer"),
+    (Submodel.INDUSTRY, (proposal(tick=2),), ValidationError, "stale or future"),
+    (Submodel.INDUSTRY, (replace(proposal(), source_id="other"),), ValidationError, "provenance"),
+    (Submodel.INDUSTRY, (replace(proposal(), amount=5),), ValidationError, "exceeds"),
+    (Submodel.INDUSTRY, (proposal(), proposal()), ValidationError, "duplicate production location"),
+    (Submodel.INDUSTRY, (proposal(), proposal(location="end")), ValidationError, "duplicate production proposal ID"),
+    (Submodel.INDUSTRY, (proposal(proposal_id="builtin:1:depot"),), ValidationError, "reserved"),
+    (Submodel.INDUSTRY, ({},), ValidationError, "typed"),
+])
+def test_invalid_production_batch_rolls_back(producer, proposals, error, match):
+    sim = Simulation(world(), daily_supply_production=[rate(), rate("end")])
+    sim.move_supply("origin", "depot", 2)
+    start = sim.checkpoint()
+    with pytest.raises(error, match=match):
+        sim.advance_with_supply_production(producer, proposals)
+    assert sim.checkpoint() == start
+
+
+@pytest.mark.parametrize("changes", [
+    {"schema_version": True}, {"rule_id": "other"}, {"amount": True},
+    {"amount": -1}, {"observed_tick": True}, {"proposal_id": " "},
+])
+def test_malformed_proposal_is_rejected(changes):
+    with pytest.raises(ValidationError):
+        replace(proposal(), **changes)
+
+
+def test_policy_json_cannot_submit_production():
+    sim = Simulation(world(), daily_supply_production=[rate()])
+    start = sim.checkpoint()
+    payload = {"schema_version": 1, "tick": 0, "action": asdict(proposal())}
+    with pytest.raises(ValidationError, match="invalid policy action fields"):
+        sim.submit_policy_proposal("industry", json.dumps(payload).encode())
+    assert sim.checkpoint() == start
 
 
 def ledger_for(sim, **kwargs):
@@ -129,6 +179,31 @@ def test_replay_regenerates_credits_from_start_and_midpoint():
     assert resumed.checkpoint() == sim.checkpoint()
     with pytest.raises(ValidationError, match="provenance conflicts"):
         ledger_for(sim, scenario_inputs=[rate(amount=8)])
+
+
+def test_submitted_production_replays_with_demand_and_dispatch():
+    sim = Simulation(
+        world(), daily_supply_production=[rate(), rate("end", 0)],
+        daily_demand=[rate("alpha", 1, role="demand")],
+    )
+    start = sim.checkpoint()
+    sim.advance_with_supply_production(Submodel.INDUSTRY, (proposal(),))
+    midpoint = sim.checkpoint()
+    resumed = Simulation.from_checkpoint(midpoint)
+    for run, initial in ((sim, start), (resumed, midpoint)):
+        with pytest.raises(ValidationError, match="stale"):
+            run.advance_with_supply_production(Submodel.INDUSTRY, (proposal(),))
+        with pytest.raises(ValidationError, match="duplicate production proposal ID"):
+            run.advance_with_supply_production(Submodel.INDUSTRY, (proposal(tick=2),))
+        assert run.checkpoint() == midpoint
+        run.move_supply("depot", "end", 2)
+        run.advance_with_supply_production(
+            Submodel.INDUSTRY, (proposal(tick=2, proposal_id="second-credit"),),
+        )
+        assert run.state.stocks == {"origin": 2, "depot": 2, "end": 2}
+        ledger, digest = ledger_for(run)
+        replay = Simulation.replay_ledger(initial, ledger, expected_ledger_digest=digest)
+        assert replay.checkpoint() == run.checkpoint()
 
 
 def test_produced_stock_can_route_through_a_disrupted_edge_after_retry():
