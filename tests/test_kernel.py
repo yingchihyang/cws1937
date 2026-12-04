@@ -157,7 +157,7 @@ def test_ledger_export_preserves_event_order_and_run_metadata():
 
     assert exports[0] == exports[1]
     ledger = json.loads(exports[0])
-    assert ledger["schema_version"] == 2
+    assert ledger["schema_version"] == 3
     assert (ledger["run_id"], ledger["scenario_id"], ledger["tick"]) == ("fixture-run", "synthetic", 3)
     assert ledger["simulation_digest"] == digest
     events = ledger["events"]
@@ -370,11 +370,13 @@ def test_atomic_ledger_and_replay(tmp_path, monkeypatch):
     provenance = [{"input_id": "map", "version": "fixture-1", "source_id": "synthetic-fixture",
                    "provenance_class": "assumed", "confidence": None, "method": "test fixture"}]
     metadata = dict(run_id="run", scenario_id="fixture", scenario_inputs=provenance)
-    sim.save_ledger(destination, **metadata)
+    trusted_digest = sim.save_ledger(destination, **metadata)
     original = destination.read_bytes()
     ledger = json.loads(original)
     assert ledger["scenario_inputs"] == provenance
-    assert Simulation.replay_ledger(initial, ledger).digest() == sim.digest()
+    assert Simulation.replay_ledger(
+        initial, ledger, expected_ledger_digest=trusted_digest,
+    ).digest() == sim.digest()
 
     with monkeypatch.context() as patch:
         def fail_replace(source, target):
@@ -387,12 +389,13 @@ def test_atomic_ledger_and_replay(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == [destination]
 
     ledger["events"][0]["outputs"]["execution_tick"] = 99
+    refresh_ledger_digest(ledger)
     with pytest.raises(ValidationError, match="ledger does not match"):
         Simulation.replay_ledger(initial, ledger)
 
     ledger = json.loads(original)
     initial["state"]["stocks"]["A"] += 1
-    with pytest.raises(ValidationError, match="replayed state"):
+    with pytest.raises(ValidationError, match="initial checkpoint digest"):
         Simulation.replay_ledger(initial, ledger)
 
 
@@ -400,6 +403,37 @@ def export_ledger(sim, **kwargs):
     output = StringIO()
     sim.write_ledger(output, run_id="run", scenario_id="fixture", **kwargs)
     return json.loads(output.getvalue())
+
+
+def refresh_ledger_digest(ledger):
+    from cws1937.kernel import _digest
+
+    ledger.pop("ledger_digest")
+    ledger["ledger_digest"] = _digest(ledger)
+
+
+def test_replay_rejects_same_word_count_rng_tampering():
+    sim = example()
+    initial = sim.checkpoint()
+    sim.random_stream("policy").getrandbits(15)
+    ledger = export_ledger(sim)
+    trusted_digest = ledger["ledger_digest"]
+    assert Simulation.replay_ledger(
+        initial, ledger, expected_ledger_digest=trusted_digest,
+    ).digest() == sim.digest()
+
+    operation = ledger["rng_operations"][1]
+    assert operation[:3] == ["policy", "getrandbits", [15]]
+    operation[2][0] = 16
+    with pytest.raises(ValidationError, match="ledger checksum mismatch"):
+        Simulation.replay_ledger(initial, ledger)
+
+    # A rewritten checksum restores internal consistency. Both draw sizes
+    # consume the same MT19937 word and leave identical simulation state.
+    refresh_ledger_digest(ledger)
+    assert Simulation.replay_ledger(initial, ledger).digest() == sim.digest()
+    with pytest.raises(ValidationError, match="trusted digest"):
+        Simulation.replay_ledger(initial, ledger, expected_ledger_digest=trusted_digest)
 
 
 @pytest.mark.parametrize("tamper", ["delete", "reorder", "inject", "gaussian", "checkpoint"])
@@ -426,6 +460,7 @@ def test_replay_rejects_tampered_rng_history(tamper):
     elif tamper == "checkpoint":
         ledger["checkpoint"]["rng"]["streams"]["policy"][1][-1] += 1
         ledger["simulation_digest"] = _digest(ledger["checkpoint"])
+    refresh_ledger_digest(ledger)
     with pytest.raises(ValidationError, match="RNG"):
         Simulation.replay_ledger(initial, ledger)
 

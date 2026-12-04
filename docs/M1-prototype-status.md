@@ -72,13 +72,13 @@ Stream handles expose draws and read-only state inspection. The current kernel
 transitions consume no draws.
 
 `Simulation.write_ledger(file, run_id=..., scenario_id=..., scenario_inputs=...)`
-exports ledger v2. Each event contains `sequence`, `run_id`, `tick`,
+exports ledger v3. Each event contains `sequence`, `run_id`, `tick`,
 `event_type`, `actor_id`, `inputs`, `outputs`, `source_or_rule_id`, and
 `rng_stream`. Sequence is zero-based in committed event order. System events
 use a null actor and deterministic events use a null RNG stream. Rule IDs
 identify the version of the modeled rule. Inputs and outputs are named JSON
 objects with typed values. Order and shipment references connect dispatch,
-resolution, and arrival. Ledger v1 exports remain archival records.
+resolution, and arrival. Ledger v1 and v2 exports remain archival records.
 
 Scenario inputs follow [provenance schema v1](../schemas/scenario-input-provenance.schema.json).
 Primary and scholarly-secondary records include a source locator. Numerical
@@ -94,9 +94,25 @@ of the run or the checkpoint used to resume it. Restoring a checkpoint starts
 a new RNG journal anchored at that snapshot. Replay re-executes the recorded
 operations and compares the cursor and cache after every entry and the full
 RNG state at the end. It independently verifies the world and event history.
-Earlier ledgers without the RNG journal and provenance version are archival.
-Replay verifies consistency with the supplied initial checkpoint. Authenticity
-requires trusting or signing the saved inputs and ledger.
+The journal covers RNG primitives and their arguments. Application-level
+distribution arguments and returned draw values are outside its scope.
+
+The ledger includes `initial_checkpoint_digest`, the SHA-256 digest of the
+checkpoint at construction or restore. Replay requires the supplied starting
+checkpoint to match it. The `ledger_digest` is SHA-256 over every ledger field
+except itself, including the initial checkpoint digest, events, provenance and
+RNG arguments. Both hashes use ASCII JSON with sorted keys, compact
+separators, escaped non-ASCII characters, and finite numbers.
+`simulation_digest` continues to identify the final checkpoint.
+
+The embedded checksum detects edits such as changing `getrandbits(15)` to
+`getrandbits(16)` even though both consume one MT19937 word. A writer who
+rewrites the checksum can make that edited ledger reproducible. For
+authenticity, retain the digest returned by `write_ledger` or `save_ledger` in
+an independently trusted store, or sign it and verify the signature before
+use. Pass that digest as `expected_ledger_digest` to `replay_ledger`. A digest
+read from the ledger under review provides only a consistency check. The
+external trust depends on who produced and retained the digest.
 
 `Simulation.save_ledger(path, ...)` writes and syncs a sibling temporary file
 before atomically replacing the destination. On POSIX it also syncs the parent
@@ -120,5 +136,20 @@ data, and calibrated parameters remain follow-on roadmap work.
 
 ```bash
 python -m pip install -e ".[dev]"
-python -m pytest -q
+python -m pytest -q -rs
 ```
+
+Run the deployment gate on `pkrocky09a` with `/usr/bin/bwrap`, a C compiler
+and static libc, using the service account and its deployment restrictions.
+
+```bash
+CWS1937_BWRAP_SMOKE=1 python -m pytest -q -rs tests/test_policy_host_deployment.py
+```
+
+The smoke test uses the real policy host and a minimal root filesystem. The
+worker checks separate user, PID, network, IPC and mount namespaces, a
+read-only root, and the absence of a host-only file before returning an
+actor-scoped proposal. General CI explicitly reports the test as skipped.
+With the gate enabled, build, launch and isolation failures fail pytest.
+In the managed command sandbox on `pkrocky09a`, Bubblewrap failed to create
+its loopback netlink socket. Deployment verification remains open.

@@ -28,7 +28,7 @@ from random import Random
 
 OrderKind = Literal["move"]
 CHECKPOINT_VERSION = 1
-LEDGER_VERSION = 2
+LEDGER_VERSION = 3
 PROVENANCE_VERSION = 1
 POLICY_VERSION = 1
 MAX_PROPOSAL_BYTES = 4096
@@ -355,6 +355,7 @@ class Simulation:
         self._random_streams: dict[str, _RecordedRandom] = {}
         self._rng_operations: list[list] = []
         self._lock = RLock()
+        self._initial_checkpoint_digest = self.digest()
 
     @property
     def state(self) -> State:
@@ -476,6 +477,7 @@ class Simulation:
             sim._rng_operations.clear()
             if _canonical_json(sim.checkpoint()) != _canonical_json(checkpoint):
                 raise ValidationError("noncanonical checkpoint contents")
+            sim._initial_checkpoint_digest = _digest(checkpoint)
         except (AttributeError, KeyError, TypeError, ValueError, OverflowError, InvariantError) as error:
             raise ValidationError(f"invalid checkpoint: {error}") from error
         return sim
@@ -488,8 +490,9 @@ class Simulation:
             checkpoint = self.checkpoint()
             rng_operations = deepcopy(sorted(self._rng_operations, key=lambda entry: entry[0]))
         state = checkpoint["state"]
-        return {
+        payload = {
             "schema_version": LEDGER_VERSION,
+            "initial_checkpoint_digest": self._initial_checkpoint_digest,
             "run_id": run_id,
             "scenario_id": scenario_id,
             "scenario_provenance_version": PROVENANCE_VERSION,
@@ -504,24 +507,26 @@ class Simulation:
                 for sequence, event in enumerate(state["events"])
             ],
         }
+        return {**payload, "ledger_digest": _digest(payload)}
 
     def write_ledger(self, destination: TextIO, *, run_id: str, scenario_id: str,
-                     scenario_inputs: list[dict] | None = None) -> None:
-        """Export a versioned JSON ledger to a caller-managed stream."""
+                     scenario_inputs: list[dict] | None = None) -> str:
+        """Export the ledger and return its digest for independent retention."""
         payload = self._ledger(run_id, scenario_id, [] if scenario_inputs is None else scenario_inputs)
         destination.write(json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n")
+        return payload["ledger_digest"]
 
     def save_ledger(self, destination: Path, *, run_id: str, scenario_id: str,
-                    scenario_inputs: list[dict] | None = None) -> None:
-        """Atomically publish a complete ledger to a local filesystem path."""
+                    scenario_inputs: list[dict] | None = None) -> str:
+        """Atomically publish a complete ledger and return its digest."""
         destination = Path(destination)
         temporary = None
         try:
             with NamedTemporaryFile(mode="w", encoding="utf-8", dir=destination.parent,
                                     delete=False) as file:
                 temporary = Path(file.name)
-                self.write_ledger(file, run_id=run_id, scenario_id=scenario_id,
-                                  scenario_inputs=scenario_inputs)
+                digest = self.write_ledger(file, run_id=run_id, scenario_id=scenario_id,
+                                           scenario_inputs=scenario_inputs)
                 file.flush()
                 os.fsync(file.fileno())
             os.replace(temporary, destination)
@@ -534,22 +539,33 @@ class Simulation:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+        return digest
 
     @classmethod
-    def replay_ledger(cls, initial_checkpoint: dict, ledger: dict) -> Simulation:
-        """Re-run M1 transitions from an input snapshot and verify the audit trail."""
+    def replay_ledger(cls, initial_checkpoint: dict, ledger: dict, *,
+                      expected_ledger_digest: str | None = None) -> Simulation:
+        """Verify and replay a ledger, optionally against an independently trusted digest."""
         try:
             if ledger["schema_version"] != LEDGER_VERSION:
                 raise ValidationError("unsupported ledger version")
             if (type(ledger.get("scenario_provenance_version")) is not int
                     or ledger["scenario_provenance_version"] != PROVENANCE_VERSION):
                 raise ValidationError("unsupported scenario input provenance version")
+            payload = {key: value for key, value in ledger.items() if key != "ledger_digest"}
+            digest = _digest(payload)
+            if digest != ledger["ledger_digest"]:
+                raise ValidationError("ledger checksum mismatch")
+            if expected_ledger_digest is not None and digest != expected_ledger_digest:
+                raise ValidationError("ledger does not match trusted digest")
+            replay = cls.from_checkpoint(initial_checkpoint)
+            if replay._initial_checkpoint_digest != ledger["initial_checkpoint_digest"]:
+                raise ValidationError("initial checkpoint digest does not match ledger")
             final = cls.from_checkpoint(ledger["checkpoint"])
+            final._initial_checkpoint_digest = replay._initial_checkpoint_digest
             metadata = (ledger["run_id"], ledger["scenario_id"], ledger["scenario_inputs"])
             final._rng_operations = ledger["rng_operations"]
             if _canonical_json(final._ledger(*metadata)) != _canonical_json(ledger):
                 raise ValidationError("ledger does not match final checkpoint")
-            replay = cls.from_checkpoint(initial_checkpoint)
             if replay._seed != final._seed or replay._state.tick > final._state.tick:
                 raise ValidationError("initial checkpoint seed or tick does not match ledger")
             replay._replay_rng(ledger["rng_operations"])
