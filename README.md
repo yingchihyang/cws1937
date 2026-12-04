@@ -22,6 +22,7 @@ Investigate how geography, military forces, logistics, fragmented political auth
 - First vertical slice: a constrained North China 1937 scenario, with transparent uncertainty and tests.
 
 ## Documents
+- [Execution Roadmap (R1/R2 and gated milestones)](docs/ROADMAP.md)
 - [HAS — high-level architecture](docs/HAS.md)
 - [MAS — model architecture](docs/MAS.md)
 - [Historical sources & provenance](docs/historical-sources.md)
