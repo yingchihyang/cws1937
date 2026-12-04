@@ -36,11 +36,14 @@ CHECKPOINT_VERSION = 2
 LEDGER_VERSION = 3
 PROVENANCE_VERSION = 1
 POLICY_VERSION = 1
+DAILY_DEMAND_VERSION = 1
+DAILY_DEMAND_RULE = "logistics.daily_demand.v1"
 MAX_PROPOSAL_BYTES = 4096
 EventKind = Literal[
     "order_queued", "order_rejected", "movement_started", "movement_arrived",
     "supply_dispatched", "supply_arrived", "submodel_committed", "submodel_rejected",
     "message_dispatched", "message_delivered", "supply_consumption_resolved",
+    "daily_supply_demand_resolved",
 ]
 
 
@@ -415,7 +418,7 @@ class RandomStream:
 class Simulation:
     def __init__(self, state: State, *, seed: int = 0, schedule: SubmodelSchedule | None = None,
                  transitions: Mapping[Submodel, CounterTransition] | None = None,
-                 counters: Mapping[str, int] | None = None):
+                 counters: Mapping[str, int] | None = None, daily_demand: list[dict] | None = None):
         if type(seed) is not int:
             raise ValidationError("simulation seed must be an integer")
         self._state = deepcopy(state)
@@ -434,6 +437,18 @@ class Simulation:
             max((seq + 1 for _, seq, _ in self._state.pending_orders), default=0),
         )
         self._state.verify()
+        rates = _scenario_provenance([] if daily_demand is None else daily_demand)
+        formations = set()
+        for rate in rates:
+            formation_id = rate.get("entity_id")
+            amount = rate.get("value")
+            if formation_id not in self._state.formations or formation_id in formations:
+                raise ValidationError("daily demand requires one rate per configured formation")
+            if (rate.get("unit") != "abstract-supply-units/day"
+                    or type(amount) is not int or amount < 0):
+                raise ValidationError("daily demand requires a nonnegative integer in abstract-supply-units/day")
+            formations.add(formation_id)
+        self._daily_demand = sorted(rates, key=lambda rate: rate["entity_id"])
         self._seed = seed
         self._random_streams: dict[str, _RecordedRandom] = {}
         self._rng_operations: list[list] = []
@@ -461,7 +476,7 @@ class Simulation:
             consumed = sum(
                 event.outputs["consumed"]
                 for event in draft.events[len(current.events):]
-                if event.kind == "supply_consumption_resolved"
+                if event.kind in ("supply_consumption_resolved", "daily_supply_demand_resolved")
             )
             if draft.total_supply() + consumed != current.total_supply():
                 raise InvariantError("supply not conserved")
@@ -522,7 +537,7 @@ class Simulation:
             for name, stream in self._random_streams.items():
                 version, words, cached = stream.generator.getstate()
                 streams[name] = [version, list(words), cached]
-            return {
+            snapshot = {
                 "schema_version": CHECKPOINT_VERSION if self._state.scheduler is not None else 1,
                 "state": self._state._record(),
                 "rng": {
@@ -531,6 +546,12 @@ class Simulation:
                     "streams": streams,
                 },
             }
+
+            if self._daily_demand:
+                snapshot["daily_demand"] = {
+                    "version": DAILY_DEMAND_VERSION, "rates": deepcopy(self._daily_demand),
+                }
+            return snapshot
 
     def digest(self) -> str:
         """Hash the versioned world, scheduler, event history and RNG state."""
@@ -560,7 +581,13 @@ class Simulation:
                 next_sequence=world["next_sequence"],
                 used_capacity={(source, target): used for source, target, used in world["used_capacity"]},
             )
-            sim = cls(state, seed=rng["seed"])
+            rates = None
+            if "daily_demand" in checkpoint:
+                demand = checkpoint["daily_demand"]
+                if type(demand["version"]) is not int or demand["version"] != DAILY_DEMAND_VERSION:
+                    raise ValidationError("unsupported daily demand version")
+                rates = demand["rates"]
+            sim = cls(state, seed=rng["seed"], daily_demand=rates)
             for name, record in rng["streams"].items():
                 sim.random_stream(name)
                 sim._random_streams[name].generator.setstate(_rng_state(record))
@@ -579,6 +606,14 @@ class Simulation:
         with self._lock:
             checkpoint = self.checkpoint()
             rng_operations = deepcopy(sorted(self._rng_operations, key=lambda entry: entry[0]))
+        inputs = _scenario_provenance(scenario_inputs)
+        by_identity = {(record["input_id"], record["version"]): record for record in inputs}
+        for rate in checkpoint.get("daily_demand", {}).get("rates", []):
+            identity = (rate["input_id"], rate["version"])
+            if identity not in by_identity:
+                inputs.append(rate)
+            elif _canonical_json(by_identity[identity]) != _canonical_json(rate):
+                raise ValidationError("ledger provenance conflicts with configured daily demand")
         state = checkpoint["state"]
         payload = {
             "schema_version": LEDGER_VERSION,
@@ -586,7 +621,7 @@ class Simulation:
             "run_id": run_id,
             "scenario_id": scenario_id,
             "scenario_provenance_version": PROVENANCE_VERSION,
-            "scenario_inputs": _scenario_provenance(scenario_inputs),
+            "scenario_inputs": inputs,
             "tick": state["tick"],
             "simulation_digest": _digest(checkpoint),
             "checkpoint": checkpoint,
@@ -837,18 +872,36 @@ class Simulation:
             if any(m.formation_id == formation.id for m in state.movements):
                 raise ValidationError("formation is in transit")
 
-            location = formation.location
-            available = state.stocks.get(location, 0)
-            if available >= request.amount:
-                state.stocks[location] -= request.amount
-                result = SupplyConsumptionResult("consumed", location, available, request.amount)
-            else:
-                result = SupplyConsumptionResult("shortage", location, available, 0)
+            result = self._consume_at(state, formation.location, request.amount)
             state.events.append(Event(
                 state.tick, "supply_consumption_resolved", request.actor,
                 asdict(request), asdict(result), "logistics.consumption.v1",
             ))
         return result
+
+    @staticmethod
+    def _consume_at(state: State, location: str, amount: int) -> SupplyConsumptionResult:
+        available = state.stocks.get(location, 0)
+        if available < amount:
+            return SupplyConsumptionResult("shortage", location, available, 0)
+        state.stocks[location] -= amount
+        return SupplyConsumptionResult("consumed", location, available, amount)
+
+    def _resolve_daily_demand(self, state: State) -> None:
+        moving = {movement.formation_id for movement in state.movements}
+        for rate in self._daily_demand:
+            formation_id = rate["entity_id"]
+            amount = rate["value"]
+            if amount == 0 or formation_id in moving:
+                continue
+            formation = state.formations[formation_id]
+            result = self._consume_at(state, formation.location, amount)
+            state.events.append(Event(
+                state.tick, "daily_supply_demand_resolved", formation.owner,
+                {"formation_id": formation_id, "amount": amount, "input_id": rate["input_id"],
+                 "input_version": rate["version"], "source_id": rate["source_id"]},
+                asdict(result), DAILY_DEMAND_RULE,
+            ))
 
     def advance(self) -> None:
         """Advance a day and atomically commit the kernel and scheduled updates."""
@@ -858,6 +911,7 @@ class Simulation:
             self._deliver_supply(state)
             self._arrive_formations(state)
             self._execute_orders(state)
+            self._resolve_daily_demand(state)
             if state.scheduler is not None:
                 self._advance_submodels(state)
 
