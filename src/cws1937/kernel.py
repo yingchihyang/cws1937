@@ -40,7 +40,7 @@ MAX_PROPOSAL_BYTES = 4096
 EventKind = Literal[
     "order_queued", "order_rejected", "movement_started", "movement_arrived",
     "supply_dispatched", "supply_arrived", "submodel_committed", "submodel_rejected",
-    "message_dispatched", "message_delivered",
+    "message_dispatched", "message_delivered", "supply_consumption_resolved",
 ]
 
 
@@ -139,6 +139,33 @@ class SupplyProposal:
             raise ValidationError("invalid supply route endpoints")
         if type(self.amount) is not int or self.amount <= 0:
             raise ValidationError("transfer must be a positive integer")
+
+
+@dataclass(frozen=True)
+class SupplyConsumptionRequest:
+    """Request supply from the current location of an owned formation."""
+
+    observed_tick: int
+    actor: str
+    formation_id: str
+    amount: int
+
+    def __post_init__(self) -> None:
+        if type(self.observed_tick) is not int or self.observed_tick < 0:
+            raise ValidationError("invalid observed tick")
+        if any(type(value) is not str or not value.strip()
+               for value in (self.actor, self.formation_id)):
+            raise ValidationError("invalid actor or formation identifier")
+        if type(self.amount) is not int or self.amount <= 0:
+            raise ValidationError("consumption must be a positive integer")
+
+
+@dataclass(frozen=True)
+class SupplyConsumptionResult:
+    status: Literal["consumed", "shortage"]
+    location: str
+    available_stock: int
+    consumed: int
 
 
 @dataclass(frozen=True)
@@ -431,7 +458,12 @@ class Simulation:
             )
             yield draft
             draft.verify()
-            if draft.total_supply() != current.total_supply():
+            consumed = sum(
+                event.outputs["consumed"]
+                for event in draft.events[len(current.events):]
+                if event.kind == "supply_consumption_resolved"
+            )
+            if draft.total_supply() + consumed != current.total_supply():
                 raise InvariantError("supply not conserved")
             if sum(f.troops for f in draft.formations.values()) != sum(
                     f.troops for f in current.formations.values()):
@@ -634,7 +666,8 @@ class Simulation:
             if history[:len(prefix)] != prefix:
                 raise ValidationError("initial checkpoint history does not match ledger")
             for event in history[len(prefix):]:
-                if event.kind not in ("order_queued", "supply_dispatched"):
+                if event.kind not in ("order_queued", "supply_dispatched",
+                                      "supply_consumption_resolved"):
                     continue
                 if not replay._state.tick <= event.tick <= final._state.tick:
                     raise ValidationError("invalid ledger command tick")
@@ -642,6 +675,8 @@ class Simulation:
                     replay.advance()
                 if event.kind == "order_queued":
                     replay.submit(Action(**event.inputs))
+                elif event.kind == "supply_consumption_resolved":
+                    replay.consume_supply(SupplyConsumptionRequest(**event.inputs))
                 else:
                     replay.move_supply(**event.inputs)
             while replay._state.tick < final._state.tick:
@@ -786,6 +821,34 @@ class Simulation:
                 {"arrival_tick": delivery.arrival_tick, "dispatch_sequence": sequence},
                 "logistics.dispatch.v1",
             ))
+
+    def consume_supply(self, request: SupplyConsumptionRequest) -> SupplyConsumptionResult:
+        """Resolve an all-or-nothing consumption request from trusted code."""
+        if type(request) is not SupplyConsumptionRequest:
+            raise ValidationError("expected a SupplyConsumptionRequest")
+        with self._transition() as state:
+            if request.observed_tick != state.tick:
+                raise ValidationError("consumption request tick does not match current tick")
+            formation = state.formations.get(request.formation_id)
+            if formation is None:
+                raise ValidationError("unknown formation")
+            if formation.owner != request.actor:
+                raise AuthorityError("actor does not own formation")
+            if any(m.formation_id == formation.id for m in state.movements):
+                raise ValidationError("formation is in transit")
+
+            location = formation.location
+            available = state.stocks.get(location, 0)
+            if available >= request.amount:
+                state.stocks[location] -= request.amount
+                result = SupplyConsumptionResult("consumed", location, available, request.amount)
+            else:
+                result = SupplyConsumptionResult("shortage", location, available, 0)
+            state.events.append(Event(
+                state.tick, "supply_consumption_resolved", request.actor,
+                asdict(request), asdict(result), "logistics.consumption.v1",
+            ))
+        return result
 
     def advance(self) -> None:
         """Advance a day and atomically commit the kernel and scheduled updates."""
