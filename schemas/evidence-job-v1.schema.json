@@ -1,0 +1,232 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CWS1937 offline evidence job manifest v1",
+  "description": "Structure only. The worker also enforces exact UTF-8 bytes, size, unique JSON keys, integer tokens, independent fixture trust, scope and replay.",
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])"
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "provenance",
+    "repository",
+    "issue",
+    "pr",
+    "head_sha",
+    "base_sha",
+    "job_kind",
+    "sources",
+    "protection_sha256",
+    "owner_id",
+    "reviewer_id",
+    "authorization_ref",
+    "nonce",
+    "watermark",
+    "expires_at",
+    "max_cycles",
+    "budget"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "provenance": {
+      "const": "synthetic"
+    },
+    "repository": {
+      "type": "string",
+      "pattern": "^[a-z0-9_-]{1,100}/[a-z0-9_.-]{1,100}(?![\\s\\S])"
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "head_sha": {
+      "type": "string"
+    },
+    "base_sha": {
+      "type": "string"
+    },
+    "job_kind": {
+      "const": "shadow_collect"
+    },
+    "sources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ci",
+        "controller_action",
+        "ledger_and_replay",
+        "lf03b",
+        "owner_roadmap",
+        "protection",
+        "pull_request",
+        "review"
+      ],
+      "properties": {
+        "ci": {
+          "$ref": "#/$defs/identifier"
+        },
+        "controller_action": {
+          "$ref": "#/$defs/identifier"
+        },
+        "ledger_and_replay": {
+          "$ref": "#/$defs/identifier"
+        },
+        "lf03b": {
+          "$ref": "#/$defs/identifier"
+        },
+        "owner_roadmap": {
+          "$ref": "#/$defs/identifier"
+        },
+        "protection": {
+          "$ref": "#/$defs/identifier"
+        },
+        "pull_request": {
+          "$ref": "#/$defs/identifier"
+        },
+        "review": {
+          "$ref": "#/$defs/identifier"
+        }
+      }
+    },
+    "protection_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}(?![\\s\\S])"
+    },
+    "owner_id": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "reviewer_id": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "authorization_ref": {
+      "$ref": "#/$defs/identifier"
+    },
+    "nonce": {
+      "$ref": "#/$defs/identifier"
+    },
+    "watermark": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "expires_at": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "max_cycles": {
+      "type": "integer",
+      "minimum": 2,
+      "maximum": 3
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "wall_seconds",
+        "cpu_seconds",
+        "rss_bytes",
+        "output_bytes",
+        "requests"
+      ],
+      "properties": {
+        "wall_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60
+        },
+        "cpu_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30
+        },
+        "rss_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 134217728
+        },
+        "output_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        },
+        "requests": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 0
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "head_sha": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}(?![\\s\\S])"
+        },
+        "base_sha": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}(?![\\s\\S])"
+        }
+      }
+    },
+    {
+      "properties": {
+        "head_sha": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}(?![\\s\\S])"
+        },
+        "base_sha": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}(?![\\s\\S])"
+        }
+      }
+    }
+  ],
+  "x-offline-policy": {
+    "manifest_max_utf8_bytes": 4096,
+    "duplicate_keys": "deny",
+    "authority": {
+      "approval": "independent synthetic owner record keyed by exact manifest SHA-256",
+      "sources": "independent catalog binding source IDs and exact fixture bundle SHA-256",
+      "approval_interval": "valid_from <= now < expires_at",
+      "approval_revoked": "deny",
+      "manifest_expiry": "now < expires_at",
+      "role_separation": "reviewer differs from owner and PR author",
+      "authorization": "NONE",
+      "host_validation": "not_run"
+    },
+    "replay": {
+      "scope": "repository",
+      "state_version": 1,
+      "state_fields": [
+        "version",
+        "repository",
+        "watermark",
+        "nonces"
+      ],
+      "floor": "independent watermark and retained nonce set required",
+      "cancel": "commit max(stored watermark, cancelled_through) before admission",
+      "claim": "commit increasing watermark and unused nonce before collection",
+      "failed_collection": "claim remains consumed",
+      "missing_or_below_floor": "deny"
+    }
+  }
+}
