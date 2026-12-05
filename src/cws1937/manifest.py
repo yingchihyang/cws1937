@@ -14,7 +14,7 @@ from typing import Any
 
 from .profiles import validate_profile
 
-MANIFEST_VERSION = "1.0"
+MANIFEST_VERSION = "1.1"
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 REVISION = re.compile(r"[0-9a-f]{40}\Z")
 
@@ -43,6 +43,7 @@ def make_manifest(
     profiles: Mapping[str, dict], initial_state_digest: str,
     final_state_digest: str | None = None,
     event_digest: str | None = None,
+    execution_contract: dict | None = None,
 ) -> dict:
     """Build a reproducible manifest without running the engine.
 
@@ -80,6 +81,8 @@ def make_manifest(
             raise ManifestError("duplicate profile identity")
         profile_ids.add(identity)
         profile_hashes[name] = sha256(canonical_bytes(profile))
+    if execution_contract is not None:
+        verify_execution_contract(execution_contract)
     simulation_profiles = {key: value for key, value in profile_hashes.items()
                            if key != "reporting"}
     simulation_identity = {
@@ -87,6 +90,7 @@ def make_manifest(
         "uninterpreted_attachments_sha256": dict(sorted(input_hashes.items())),
         "simulation_profiles_sha256": dict(sorted(simulation_profiles.items())),
         "initial_state_sha256": initial_state_digest,
+        "execution_contract": execution_contract,
     }
     manifest = {
         "schema_version": MANIFEST_VERSION,
@@ -106,6 +110,30 @@ def make_manifest(
     }
     manifest["manifest_sha256"] = sha256(canonical_bytes(manifest))
     return manifest
+
+
+def verify_execution_contract(contract: object) -> None:
+    """Validate metadata for an actually executed daily-advance plan."""
+    if type(contract) is not dict or set(contract) != {
+        "kind", "days", "event_serialization", "python_implementation",
+        "python_version", "checkpoint_schema",
+    }:
+        raise ManifestError("unsupported execution contract")
+    if contract["kind"] != "daily_advance_v1":
+        raise ManifestError("unsupported execution plan kind")
+    if type(contract["days"]) is not int or not 0 <= contract["days"] <= 366:
+        raise ManifestError("invalid executed day count")
+    if contract["event_serialization"] != "event_dataclass_canonical_json_v1":
+        raise ManifestError("unsupported event serialization")
+    if (type(contract["python_implementation"]) is not str
+            or not re.fullmatch(r"[a-z][a-z0-9_]{0,40}", contract["python_implementation"])):
+        raise ManifestError("invalid Python implementation")
+    version = contract["python_version"]
+    if (type(version) is not list or len(version) != 3
+            or any(type(v) is not int or not 0 <= v < 1000 for v in version)):
+        raise ManifestError("invalid Python version")
+    if type(contract["checkpoint_schema"]) is not int or contract["checkpoint_schema"] not in (1, 2):
+        raise ManifestError("unsupported kernel checkpoint schema")
 
 
 def verify_manifest(manifest: object) -> None:
@@ -129,6 +157,7 @@ def verify_manifest(manifest: object) -> None:
     identity_keys = {
         "revision", "seed", "uninterpreted_attachments_sha256",
         "simulation_profiles_sha256", "initial_state_sha256",
+        "execution_contract",
     }
     if type(identity) is not dict or set(identity) != identity_keys:
         raise ManifestError("incorrect simulation identity fields")
@@ -150,6 +179,8 @@ def verify_manifest(manifest: object) -> None:
                     or type(digest) is not str or not HEX64.fullmatch(digest)):
                 raise ManifestError("invalid digest map entry")
 
+    if identity["execution_contract"] is not None:
+        verify_execution_contract(identity["execution_contract"])
     attachments = identity["uninterpreted_attachments_sha256"]
     sim_profiles = identity["simulation_profiles_sha256"]
     all_profiles = manifest["profiles_sha256"]
