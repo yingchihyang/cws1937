@@ -7,6 +7,7 @@ Additional action transcripts and configured submodels need a separate contract.
 from __future__ import annotations
 
 from dataclasses import asdict
+import sys
 
 from .kernel import Simulation, State
 from .manifest import ManifestError, assert_replay_match, canonical_bytes, make_manifest, sha256
@@ -32,14 +33,23 @@ def run_daily_replay(
     if "run_plan" in inputs:
         raise ManifestError("reserved input name run_plan")
     sim = Simulation(initial, seed=seed)
+    initial_checkpoint = sim.checkpoint()
     initial_digest = sim.digest()
+    contract = {
+        "kind": "daily_advance_v1",
+        "days": days,
+        "event_serialization": "event_dataclass_canonical_json_v1",
+        "python_implementation": sys.implementation.name,
+        "python_version": list(sys.version_info[:3]),
+        "checkpoint_schema": initial_checkpoint["schema_version"],
+    }
     for _ in range(days):
         sim.advance()
     final = sim.state
     event_digest = sha256(canonical_bytes([asdict(event) for event in final.events]))
     return make_manifest(
         revision=revision, seed=seed,
-        inputs={**inputs, "run_plan": canonical_bytes({"type": "daily_advance_v1", "days": days})},
+        inputs=inputs, execution_contract=contract,
         profiles=profiles,
         initial_state_digest=initial_digest,
         final_state_digest=sim.digest(),
