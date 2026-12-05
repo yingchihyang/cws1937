@@ -1,0 +1,48 @@
+{
+  "hosts": {
+    "observer-host-fixture": "192.0.2.10",
+    "other-host-fixture": "192.0.2.11"
+  },
+  "acls": [
+    {
+      "action": "accept",
+      "src": ["tag:observer-client-fixture"],
+      "proto": "tcp",
+      "dst": ["observer-host-fixture:2222"]
+    },
+    {
+      "action": "accept",
+      "src": ["owner-fixture@example.com"],
+      "proto": "tcp",
+      "dst": ["observer-host-fixture:22"]
+    }
+  ],
+  "tests": [
+    {
+      "src": "owner-fixture@example.com",
+      "proto": "tcp",
+      "accept": ["observer-host-fixture:22"]
+    },
+    {
+      "src": "tag:observer-client-fixture",
+      "proto": "tcp",
+      "accept": ["observer-host-fixture:2222"],
+      "deny": ["observer-host-fixture:22", "other-host-fixture:2222"]
+    },
+    {
+      "src": "outsider-fixture@example.com",
+      "proto": "tcp",
+      "deny": ["observer-host-fixture:2222"]
+    },
+    {
+      "src": "revoked-fixture@example.com",
+      "proto": "tcp",
+      "deny": ["observer-host-fixture:2222"]
+    },
+    {
+      "src": "tag:observer-client-fixture",
+      "proto": "udp",
+      "deny": ["observer-host-fixture:2222"]
+    }
+  ]
+}
