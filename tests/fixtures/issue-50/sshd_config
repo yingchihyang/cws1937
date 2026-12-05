@@ -1,0 +1,18 @@
+# Synthetic separate sshd listener. No Include or references to host defaults.
+Port 2222
+ListenAddress 192.0.2.10
+AllowUsers observer-fixture
+PermitRootLogin no
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthorizedKeysFile /example-fixture/keys/%u
+StrictModes yes
+DisableForwarding yes
+PermitTunnel no
+PermitTTY no
+PermitUserRC no
+PermitUserEnvironment no
+MaxSessions 1
+ForceCommand /example-fixture/bin/read-approved-snapshot
