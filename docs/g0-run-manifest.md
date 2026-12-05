@@ -1,10 +1,10 @@
 # G0 reproducible-run manifest v1
 
-Scope: initial deterministic run identity for #7 and #8. This is a **software provenance format**, not an empirical historical model or an execution harness.
+Scope: initial deterministic run identity and bounded kernel replay for #7 and #8. This is a **software provenance format**, not an empirically validated historical model.
 
-Use `cws1937.manifest.make_manifest` with: (1) the full 40-character lowercase Git commit SHA (obtained independently), (2) a signed 64-bit seed, (3) exact input bytes indexed by stable logical identifier, (4) validated v0.1 profile descriptors keyed by kind, and (5) the engine's initial `State.digest()`. After execution supply final `State.digest()` and the SHA-256 of a **defined canonical event-log serialization**; call `assert_replay_match()` for same-identity reruns.
+Use `cws1937.manifest.make_manifest` with: (1) the full 40-character lowercase Git commit SHA (obtained independently), (2) a signed 64-bit seed, (3) exact input bytes indexed by stable logical identifier, (4) validated v0.1 profile descriptors keyed by kind, and (5) the engine's initial `State.digest()`. After execution supply final engine `Simulation.digest()` and the SHA-256 of the canonically serialized event list; call `assert_replay_match()` for same-identity reruns. This comparison now rejects incomplete or internally inconsistent manifests via `verify_manifest()`.
 
-The module makes no network or filesystem calls, and authenticates **neither** revision nor historical inputs. Callers must pin the source snapshot themselves. Raw byte changes are observable, including whitespace changes. Profile JSON uses sorted-key canonical encoding; profile descriptors are validated via the existing `profiles.py`. The reporting profile hash appears in the manifest but does not affect `simulation_id`: it must never be treated as an engine input. The manifest explicitly records software verification, historical calibration and historical validation as `not_run`, including for identical replay hashes.
+The module makes no network or filesystem calls, and authenticates **neither** revision nor historical inputs. The input byte map is named `uninterpreted_attachments_sha256` and `execution_binding` is always `unverified`: it does NOT prove that these attachments were used to initialize the kernel. Callers must pin the source snapshot themselves. Raw byte changes are observable, including whitespace changes. Profile JSON uses sorted-key canonical encoding; profile descriptors are validated via the existing `profiles.py`. The reporting profile hash appears in the manifest but does not affect `simulation_id`: it must never be treated as an engine input. The manifest explicitly records software verification, historical calibration and historical validation as `not_run`, including for identical replay hashes.
 
 ## Boundaries and next integration phase
 
@@ -33,3 +33,9 @@ assert m["validation"]["historical_validation"] == "not_run"
 ```
 
 All example values are synthetic. Do not mark the issue complete until actual end-to-end replay, invariants, and evidence-backed profile checks are implemented.
+
+## G1 bounded replay scope
+
+`cws1937.replay.run_daily_replay` executes an actual `Simulation` with the supplied `State`, explicit seed, and a recorded 0–366-day advance plan. It does not interpret attached input data or numerical profile overrides. Pre-existing pending work inside the supplied State may be executed by the kernel on advancement; the initial engine checkpoint digest fingerprints this state. No new actions are submitted by this harness. `compare_daily_replays` executes the same configuration twice and checks resulting whole-engine checkpoint digest and canonical serialized event-log digest. Full validation and historical calibration remain `not_run`, even when the comparison passes.
+
+`verify_manifest` checks exact schema fields, complete SHA-256 formats, internally consistent simulation identity, and a recomputed manifest checksum. These are **internal consistency checks** and do not authenticate the submitter or the Git revision. Use independently authenticated trusted inputs and process isolation before any provenance claim. Python/RNG runtime pinning, action transcript input, and evidence-backed scenario parsing remain unimplemented.
