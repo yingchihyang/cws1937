@@ -3,7 +3,7 @@ import hashlib
 
 import pytest
 
-from cws1937.manifest import ManifestError, assert_replay_match, make_manifest
+from cws1937.manifest import ManifestError, assert_replay_match, make_manifest, verify_manifest
 
 
 REV = "a" * 40
@@ -97,3 +97,43 @@ def test_manifest_inputs_not_mutated():
     before = copy.deepcopy(original)
     manifest(profiles={"model": original})
     assert original == before
+
+
+def test_manifest_checksum_and_identity_tampering_rejected():
+    good = manifest()
+    verify_manifest(good)
+    forged = [
+        {"result": {"final_state_sha256": "x", "event_log_sha256": "y"}},
+        {**good, "simulation_id": "0" * 64},
+        {**good, "manifest_sha256": "0" * 64},
+        {**good, "schema_version": "999"},
+        {**good, "execution_binding": "verified"},
+    ]
+    altered = copy.deepcopy(good)
+    altered["simulation_identity"]["seed"] = 99
+    forged.append(altered)
+    for candidate in forged:
+        with pytest.raises(ManifestError):
+            assert_replay_match(candidate, candidate)
+
+
+def test_manifest_result_format_and_required_fields():
+    good = manifest()
+    invalid = copy.deepcopy(good)
+    invalid["result"]["event_log_sha256"] = "invalid"
+    with pytest.raises(ManifestError):
+        verify_manifest(invalid)
+    missing = copy.deepcopy(good)
+    del missing["simulation_identity"]["initial_state_sha256"]
+    with pytest.raises(ManifestError):
+        verify_manifest(missing)
+    extra = {**good, "untrusted": True}
+    with pytest.raises(ManifestError):
+        verify_manifest(extra)
+
+
+def test_attachment_hashes_explicitly_not_executed():
+    good = manifest()
+    assert good["execution_binding"] == "unverified"
+    assert "uninterpreted_attachments_sha256" in good["simulation_identity"]
+    assert "inputs_sha256" not in good["simulation_identity"]
