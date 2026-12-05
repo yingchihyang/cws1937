@@ -1,4 +1,4 @@
-# G0 reproducible-run manifest v1
+# G0/G1 reproducible-run manifest v1.1
 
 Scope: initial deterministic run identity and bounded kernel replay for #7 and #8. This is a **software provenance format**, not an empirically validated historical model.
 
@@ -39,3 +39,9 @@ All example values are synthetic. Do not mark the issue complete until actual en
 `cws1937.replay.run_daily_replay` executes an actual `Simulation` with the supplied `State`, explicit seed, and a recorded 0–366-day advance plan. It does not interpret attached input data or numerical profile overrides. Pre-existing pending work inside the supplied State may be executed by the kernel on advancement; the initial engine checkpoint digest fingerprints this state. No new actions are submitted by this harness. `compare_daily_replays` executes the same configuration twice and checks resulting whole-engine checkpoint digest and canonical serialized event-log digest. Full validation and historical calibration remain `not_run`, even when the comparison passes.
 
 `verify_manifest` checks exact schema fields, complete SHA-256 formats, internally consistent simulation identity, and a recomputed manifest checksum. These are **internal consistency checks** and do not authenticate the submitter or the Git revision. Use independently authenticated trusted inputs and process isolation before any provenance claim. Python/RNG runtime pinning, action transcript input, and evidence-backed scenario parsing remain unimplemented.
+
+## Executed-plan binding (v1.1)
+
+The G1 runner now supplies a separately validated `simulation_identity.execution_contract`: the actual `daily_advance_v1` day count, `event_dataclass_canonical_json_v1` serialization, Python implementation, Python major/minor/micro runtime version and kernel checkpoint schema version. These fields influence `simulation_id` and are checked by `verify_manifest()`. Uninterpreted file attachments remain explicitly unbound; version 1.0 manifests are rejected rather than silently reinterpreted. The pre-existing pending orders, shipments and scheduler within `State` are included via the initial `Simulation.digest()` checkpoint fingerprint, and can execute during advances. Same-identity replay comparisons now include this execution plan.
+
+This is a **bounded real execution proof**, not an authenticated source-to-state parser or calibrated historical experiment. Independent source provenance, runtime attestation, action transcript input, complete scientific verification, and real-world validation remain future gates.
