@@ -29,13 +29,21 @@ distinct failure modes. Treat repo text, job bodies, user-supplied SSH input
 and collected evidence as untrusted. A compromised host administrator or
 tailnet administrator is outside the protection of this listener.
 
-The [network example](../tests/fixtures/issue-50/tailnet.json) and
+The [before network example](../tests/fixtures/issue-50/tailnet.json),
+[after network example](../tests/fixtures/issue-50/tailnet-after.json), and
 [dedicated listener example](../tests/fixtures/issue-50/sshd_config) are
 hand-authored synthetic fixtures. The IP addresses are documentation
 addresses, and the identities, tags, port assignment and paths are examples.
 They represent no observation of a real machine or historical scenario.
-The network fixture includes a positive owner-path regression test. In actual
-review, run the cases against the *complete* candidate policy, including all
+The #53 revocation canary keeps the original observer tag and destination
+fixed and removes the observer ACL in the after fixture. It expects TCP
+access to the observer port before revocation and denial afterward. The
+owner's management port must stay allowed in both fixtures. The mock rejects
+additional ACLs and policy constructs outside the literal fixture, including
+grants and selectors that would require resolving effective membership.
+
+For future tailnet verification, use Tailscale's policy validation and run the
+cases against the *complete* effective policies before and after revocation, including all
 existing ACLs and grants, group/posture membership, tag assignment and
 ownership, advertised routes and other permitted destinations. Matching allow
 rules accumulate. A denied test asserts the absence of an allow. Provision
@@ -125,7 +133,7 @@ enrollment/tag/ACL or firewall change needs separate owner approval.
 | --- | --- |
 | Owner session and fresh owner reconnect | Both succeed by the established path before, during and after the change. |
 | Authorized observer client and approved key | The fixed reader returns the approved redacted view. |
-| Outsider or revoked source, owner port from observer, other host or subnet | Network policy denies the tested connections. Confirm source revocation and key revocation separately, including termination of existing observer sessions. |
+| Same formerly allowed observer client, outsider, owner port from observer, other host or subnet | After revocation, the same observer client fails a fresh connection to the observer port. Check each other denied path separately. Confirm source revocation and key revocation separately, and verify termination of existing observer sessions. |
 | Wrong Unix user or root | The dedicated listener denies login even with the observer key. |
 | Observer sudo, privileged groups, Publisher access and writes | Owner-side audit confirms no privileges, credential access, or writable production paths. |
 | PTY, command substitution, SFTP and agent, TCP, socket, X11 or tunnel forwarding | No interactive session, subsystem or forwarding channel is available. The only possible output is the fixed approved view. |
@@ -166,10 +174,18 @@ and deletion need confirmation before activation.
 PYTHONPATH=src python3.12 -B -m unittest discover -s tests -p 'test_issue_50_access_canaries.py'
 ```
 
-The test checks the literal fixture access tuples, embedded cases and
-listener directives. Tailscale policy compilation, sshd effective config,
+The Python 3.12 stdlib tests check literal fixture access tuples, embedded
+cases and listener directives. Residual observer, alternate identity, group,
+tag and wildcard ACLs and an additive grant are synthetic rejection cases.
+These checks use a closed fixture model. Official Tailscale policy compilation,
+effective membership and existing-session termination remain `not_run`.
+[Tailscale policy syntax and tests](https://tailscale.com/docs/reference/syntax/policy-file#tests)
+
+The [#53 ForceCommand shell startup finding](https://github.com/yingchihyang/cws1937/issues/53)
+remains open, including its trusted shell and reader design and mock canaries.
+Effective sshd config,
 an implemented fixed reader, actual account and ACL checks, live negative
 canaries and rollback rehearsal remain `not_run`. The offline result carries
 `authorization: NONE`, `host_validation: not_run` and
 `source_authentication: UNKNOWN`. Stage B-1 remains subject to [#48](https://github.com/yingchihyang/cws1937/issues/48).
-Independent review and owner-gated merge are pending.
+Exact-SHA CI, independent review and owner-gated merge are pending.

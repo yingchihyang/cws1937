@@ -14,30 +14,36 @@ OTHER_HOST = "other-host-fixture:2222"
 
 
 class AccessCanaries(unittest.TestCase):
-    def test_literal_network_policy_and_embedded_expectations(self):
-        policy = json.loads((FIXTURES / "tailnet.json").read_text())
-        self.assertEqual(set(policy), {"hosts", "acls", "tests"})
+    def assert_literal_network_policy(self, policy, *, observer_allowed):
+        # Reject policy constructs this mock cannot evaluate, including
+        # additive grants and selectors that require membership expansion.
+        self.assertEqual(set(policy), {"hosts", "tagOwners", "acls", "tests"})
+        self.assertEqual(policy["tagOwners"], {OBSERVER: [OWNER]})
         self.assertEqual(policy["hosts"], {
             "observer-host-fixture": "192.0.2.10",
             "other-host-fixture": "192.0.2.11",
         })
+        observer_accept = {OBSERVER_PORT} if observer_allowed else set()
+        observer_deny = {OWNER_PORT, OTHER_HOST, OBSERVER_PORT} - observer_accept
         expected = {
             (OWNER, "tcp"): ({OWNER_PORT}, set()),
-            (OBSERVER, "tcp"): ({OBSERVER_PORT}, {OWNER_PORT, OTHER_HOST}),
+            (OBSERVER, "tcp"): (observer_accept, observer_deny),
             ("outsider-fixture@example.com", "tcp"): (set(), {OBSERVER_PORT}),
-            ("revoked-fixture@example.com", "tcp"): (set(), {OBSERVER_PORT}),
             (OBSERVER, "udp"): (set(), {OBSERVER_PORT}),
         }
         # Limit the check to literal, single-source/single-destination ACLs.
         rules = policy["acls"]
-        self.assertEqual(len(rules), 2)
         for rule in rules:
             self.assertEqual(set(rule), {"action", "src", "proto", "dst"})
             self.assertEqual(rule["action"], "accept")
             self.assertEqual(len(rule["src"]), 1)
             self.assertEqual(len(rule["dst"]), 1)
         allowed = {(rule["src"][0], rule["proto"], rule["dst"][0]) for rule in rules}
-        self.assertEqual(allowed, {(OWNER, "tcp", OWNER_PORT), (OBSERVER, "tcp", OBSERVER_PORT)})
+        expected_allows = {
+            (*key, dst) for key, (accept, _) in expected.items() for dst in accept
+        }
+        self.assertEqual(allowed, expected_allows)
+        self.assertEqual(len(rules), len(expected_allows))
 
         pending = expected.copy()
         for case in policy["tests"]:
@@ -51,6 +57,38 @@ class AccessCanaries(unittest.TestCase):
             for dst in deny:
                 self.assertNotIn((*key, dst), allowed)
         self.assertFalse(pending)
+
+    def test_same_observer_loses_access_and_owner_retains_access(self):
+        for filename, observer_allowed in [
+            ("tailnet.json", True),
+            ("tailnet-after.json", False),
+        ]:
+            with self.subTest(fixture=filename):
+                policy = json.loads((FIXTURES / filename).read_text())
+                self.assert_literal_network_policy(policy, observer_allowed=observer_allowed)
+
+    def test_revocation_rejects_residual_acl_paths(self):
+        for source in [OBSERVER, OWNER, "group:fixture", "tag:alternate-fixture", "*"]:
+            with self.subTest(source=source):
+                policy = json.loads((FIXTURES / "tailnet-after.json").read_text())
+                policy["acls"].append({
+                    "action": "accept",
+                    "src": [source],
+                    "proto": "tcp",
+                    "dst": [OBSERVER_PORT],
+                })
+                with self.assertRaises(AssertionError):
+                    self.assert_literal_network_policy(policy, observer_allowed=False)
+
+    def test_revocation_rejects_additive_grants(self):
+        policy = json.loads((FIXTURES / "tailnet-after.json").read_text())
+        policy["grants"] = [{
+            "src": [OBSERVER],
+            "dst": ["observer-host-fixture"],
+            "ip": ["tcp:2222"],
+        }]
+        with self.assertRaises(AssertionError):
+            self.assert_literal_network_policy(policy, observer_allowed=False)
 
     def test_observer_listener_fixture_is_closed_to_other_users_and_forwarding(self):
         lines = (FIXTURES / "sshd_config").read_text().splitlines()
