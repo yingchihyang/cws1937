@@ -1,7 +1,8 @@
 """G1 bounded execution and reproducibility checks for the uncalibrated kernel.
 
-Runs only an explicitly bounded sequence of empty daily advances. More complex
-actions and configured submodels need a separately versioned action transcript.
+Runs only an explicitly bounded sequence of daily advances with no newly
+submitted actions. Pre-existing pending work inside the supplied State may run.
+Additional action transcripts and configured submodels need a separate contract.
 """
 from __future__ import annotations
 
@@ -15,11 +16,12 @@ def run_daily_replay(
     *, initial: State, days: int, revision: str, seed: int,
     inputs: dict[str, bytes], profiles: dict[str, dict],
 ) -> dict:
-    """Execute the actual engine and bind a manifest to the resulting events.
+    """Execute the actual engine and fingerprint its resulting events.
 
     Input bytes and profiles must describe the run; this function does not
     interpret scenario files. Only the provided State, seed and days are used.
-    Refuse to imply that profile settings changed engine behavior.
+    Refuse to imply that profile settings changed engine behavior. The caller's
+    attachment bytes are not bound to execution and are marked unverified.
     """
     if type(initial) is not State:
         raise ManifestError("initial state must be State")
