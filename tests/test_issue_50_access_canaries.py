@@ -11,6 +11,123 @@ OWNER = "owner-fixture@example.com"
 OBSERVER_PORT = "observer-host-fixture:2222"
 OWNER_PORT = "observer-host-fixture:22"
 OTHER_HOST = "other-host-fixture:2222"
+SHELL = "/example-fixture/bin/dash"
+READER = "/example-fixture/bin/read-approved-snapshot"
+FORCED_COMMAND = f"exec {READER}"
+HOME = "/example-fixture/home"
+SNAPSHOT = "/example-fixture/view/approved-snapshot"
+STARTUP_FILES = ("/etc/profile", f"{HOME}/.profile")
+
+# Symbolic pins and effective access claims supplied by the synthetic inventory.
+PINS = {SHELL: "approved-static-dash", READER: "approved-static-reader"}
+SESSION_ENV = {
+    "HOME": HOME,
+    "LOGNAME": "observer-fixture",
+    "USER": "observer-fixture",
+    "SHELL": SHELL,
+    "PATH": "/example-fixture/bin",
+    "SSH_CLIENT": "192.0.2.11 40000 2222",
+    "SSH_CONNECTION": "192.0.2.11 40000 192.0.2.10 2222",
+}
+FILES = {*PINS, *STARTUP_FILES, SNAPSHOT, "/example-fixture/keys/observer-fixture"}
+DIRECTORIES = {str(parent) for path in FILES for parent in Path(path).parents}
+DIRECTORIES.add("/etc/ssh")  # Protect the absence of the system sshrc.
+
+
+class ForceCommandCanaries(unittest.TestCase):
+    def setUp(self):
+        self.fs = {
+            path: {"kind": kind, "uid": 0, "observer_writable": False}
+            for kind, paths in (("directory", DIRECTORIES), ("file", FILES))
+            for path in paths
+        }
+        self.session = {
+            "shell": SHELL,
+            "shell_argv": ["dash", "-c", FORCED_COMMAND],
+            "environment": SESSION_ENV.copy(),
+            "startup_reads": [],
+            "executables": {
+                path: {"pin": pin, "dependencies": []} for path, pin in PINS.items()
+            },
+            "reader_argv": [READER],
+            "reader_data_reads_allowed": [SNAPSHOT],
+            "production_writes_allowed": [],
+        }
+
+    def assert_snapshot_boundary(self):
+        # Compare modeled observations with the closed design. Unknown paths,
+        # privileges, executable dependencies and environment fail the canary.
+        self.assertEqual(self.session["shell"], SHELL)
+        self.assertEqual(self.session["shell_argv"], ["dash", "-c", FORCED_COMMAND])
+        self.assertEqual(self.session["environment"], SESSION_ENV)
+        self.assertEqual(self.session["startup_reads"], [])
+        self.assertEqual(set(self.fs), FILES | DIRECTORIES)
+        for path, entry in self.fs.items():
+            kind = "directory" if path in DIRECTORIES else "file"
+            self.assertEqual(
+                entry, {"kind": kind, "uid": 0, "observer_writable": False}, path
+            )
+        self.assertEqual(self.session["executables"], {
+            path: {"pin": pin, "dependencies": []} for path, pin in PINS.items()
+        })
+        self.assertEqual(self.session["reader_argv"], [READER])
+        self.assertEqual(self.session["reader_data_reads_allowed"], [SNAPSHOT])
+        self.assertEqual(self.session["production_writes_allowed"], [])
+
+    def test_fixed_snapshot_request(self):
+        self.assert_snapshot_boundary()
+
+    def test_rejects_writable_file_or_ancestor(self):
+        for path in (*STARTUP_FILES, HOME, "/example-fixture", "/example-fixture/bin"):
+            with self.subTest(path=path):
+                original = self.fs[path]
+                self.fs[path] = {**original, "observer_writable": True}
+                with self.assertRaises(AssertionError):
+                    self.assert_snapshot_boundary()
+                self.fs[path] = original
+
+    def test_rejects_unexpected_environment(self):
+        for name, value in {
+            "BASH_ENV": "/unapproved/startup",
+            "ENV": "/unapproved/startup",
+            "PATH": "/unapproved/bin:/example-fixture/bin",
+            "SSH_ORIGINAL_COMMAND": "arbitrary-command /unapproved/path",
+        }.items():
+            with self.subTest(variable=name):
+                self.session["environment"] = {**SESSION_ENV, name: value}
+                with self.assertRaises(AssertionError):
+                    self.assert_snapshot_boundary()
+        self.session["environment"] = {**SESSION_ENV, "SSH_ORIGINAL_COMMAND": ""}
+        with self.assertRaises(AssertionError):
+            self.assert_snapshot_boundary()
+
+    def test_rejects_unapproved_execution_or_data_access(self):
+        approved = self.session.copy()
+        for field, value in [
+            ("shell", "/unapproved/shell"),
+            ("shell_argv", ["-dash", "-c", FORCED_COMMAND]),
+            ("shell_argv", ["dash", "-c", f"{FORCED_COMMAND} /unapproved/path"]),
+            ("startup_reads", ["/etc/ssh/sshrc"]),
+            ("reader_argv", [READER, "/unapproved/path"]),
+            ("reader_data_reads_allowed", [SNAPSHOT, "/unapproved/private-data"]),
+            ("production_writes_allowed", ["/unapproved/service-data"]),
+        ]:
+            with self.subTest(field=field, value=value):
+                self.session = {**approved, field: value}
+                with self.assertRaises(AssertionError):
+                    self.assert_snapshot_boundary()
+
+    def test_rejects_changed_pin_or_interpreter_dependency(self):
+        for path in PINS:
+            for changed in (
+                {"pin": "changed-build", "dependencies": []},
+                {"pin": PINS[path], "dependencies": ["/unapproved/interpreter"]},
+            ):
+                with self.subTest(path=path, changed=changed):
+                    self.session["executables"][path] = changed
+                    with self.assertRaises(AssertionError):
+                        self.assert_snapshot_boundary()
+                    self.session["executables"][path] = {"pin": PINS[path], "dependencies": []}
 
 
 class AccessCanaries(unittest.TestCase):
@@ -112,5 +229,5 @@ class AccessCanaries(unittest.TestCase):
             "PermitUserRC": "no",
             "PermitUserEnvironment": "no",
             "MaxSessions": "1",
-            "ForceCommand": "/example-fixture/bin/read-approved-snapshot",
+            "ForceCommand": FORCED_COMMAND,
         })

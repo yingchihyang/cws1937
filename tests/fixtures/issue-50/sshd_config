@@ -1,4 +1,5 @@
-# Synthetic separate sshd listener. No Include or references to host defaults.
+# Synthetic separate listener. The account shell and isolation are separate
+# design requirements documented in docs/issue-50-observer-access.md.
 Port 2222
 ListenAddress 192.0.2.10
 AllowUsers observer-fixture
@@ -15,4 +16,4 @@ PermitTTY no
 PermitUserRC no
 PermitUserEnvironment no
 MaxSessions 1
-ForceCommand /example-fixture/bin/read-approved-snapshot
+ForceCommand exec /example-fixture/bin/read-approved-snapshot
