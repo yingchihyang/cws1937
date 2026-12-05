@@ -84,12 +84,13 @@ def make_manifest(
                            if key != "reporting"}
     simulation_identity = {
         "revision": revision, "seed": seed,
-        "inputs_sha256": dict(sorted(input_hashes.items())),
+        "uninterpreted_attachments_sha256": dict(sorted(input_hashes.items())),
         "simulation_profiles_sha256": dict(sorted(simulation_profiles.items())),
         "initial_state_sha256": initial_state_digest,
     }
     manifest = {
         "schema_version": MANIFEST_VERSION,
+        "execution_binding": "unverified",
         "simulation_identity": simulation_identity,
         "simulation_id": sha256(canonical_bytes(simulation_identity)),
         "profiles_sha256": dict(sorted(profile_hashes.items())),
@@ -107,9 +108,86 @@ def make_manifest(
     return manifest
 
 
+def verify_manifest(manifest: object) -> None:
+    """Fail closed on altered, incomplete, or unsupported manifest records.
+
+    A recomputed checksum establishes internal consistency, not authenticity.
+    Host authentication of Git refs, artifact bytes and execution remains separate.
+    """
+    required = {
+        "schema_version", "execution_binding", "simulation_identity",
+        "simulation_id", "profiles_sha256", "result", "validation",
+        "manifest_sha256",
+    }
+    if type(manifest) is not dict or set(manifest) != required:
+        raise ManifestError("incorrect manifest fields")
+    if manifest["schema_version"] != MANIFEST_VERSION:
+        raise ManifestError("unsupported manifest version")
+    if manifest["execution_binding"] != "unverified":
+        raise ManifestError("unsupported execution binding")
+    identity = manifest["simulation_identity"]
+    identity_keys = {
+        "revision", "seed", "uninterpreted_attachments_sha256",
+        "simulation_profiles_sha256", "initial_state_sha256",
+    }
+    if type(identity) is not dict or set(identity) != identity_keys:
+        raise ManifestError("incorrect simulation identity fields")
+    if (type(identity["revision"]) is not str
+            or not REVISION.fullmatch(identity["revision"])
+            or type(identity["seed"]) is not int
+            or not -(2**63) <= identity["seed"] < 2**63):
+        raise ManifestError("invalid revision or seed")
+    if (type(identity["initial_state_sha256"]) is not str
+            or not HEX64.fullmatch(identity["initial_state_sha256"])):
+        raise ManifestError("invalid initial-state digest")
+
+    def verify_hash_map(value: object, *, nonempty: bool = False) -> None:
+        if type(value) is not dict or (nonempty and not value):
+            raise ManifestError("invalid digest map")
+        for key, digest in value.items():
+            if (type(key) is not str
+                    or not re.fullmatch(r"[a-z][a-z0-9_.-]{0,127}", key)
+                    or type(digest) is not str or not HEX64.fullmatch(digest)):
+                raise ManifestError("invalid digest map entry")
+
+    attachments = identity["uninterpreted_attachments_sha256"]
+    sim_profiles = identity["simulation_profiles_sha256"]
+    all_profiles = manifest["profiles_sha256"]
+    verify_hash_map(attachments, nonempty=True)
+    verify_hash_map(sim_profiles)
+    verify_hash_map(all_profiles)
+    if ("reporting" in sim_profiles
+            or {k: v for k, v in all_profiles.items() if k != "reporting"} != sim_profiles):
+        raise ManifestError("simulation profiles inconsistent with manifest")
+    result = manifest["result"]
+    if type(result) is not dict or set(result) != {
+        "final_state_sha256", "event_log_sha256",
+    }:
+        raise ManifestError("invalid result fields")
+    for value in result.values():
+        if value is not None and (type(value) is not str or not HEX64.fullmatch(value)):
+            raise ManifestError("invalid result digest")
+    validation = manifest["validation"]
+    if type(validation) is not dict or validation != {
+        "software_verification": "not_run",
+        "historical_calibration": "not_run",
+        "historical_validation": "not_run",
+    }:
+        raise ManifestError("unsupported validation status")
+    if (type(manifest["simulation_id"]) is not str
+            or manifest["simulation_id"] != sha256(canonical_bytes(identity))):
+        raise ManifestError("simulation identity checksum mismatch")
+    supplied = manifest["manifest_sha256"]
+    body = {key: value for key, value in manifest.items() if key != "manifest_sha256"}
+    if type(supplied) is not str or supplied != sha256(canonical_bytes(body)):
+        raise ManifestError("manifest checksum mismatch")
+
+
 def assert_replay_match(reference: dict, candidate: dict) -> None:
     """Reject same-identity reruns with differing final/event digests."""
-    if reference.get("simulation_id") != candidate.get("simulation_id"):
+    verify_manifest(reference)
+    verify_manifest(candidate)
+    if reference["simulation_id"] != candidate["simulation_id"]:
         raise ManifestError("different simulation identity")
     a, b = reference.get("result"), candidate.get("result")
     if not isinstance(a, dict) or not isinstance(b, dict):
